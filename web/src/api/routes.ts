@@ -76,6 +76,10 @@ export const API_ROUTES = {
   },
   reports: {
     dashboard: '/v1/reports/dashboard/',
+    filterMetadata: '/v1/reports/filter-metadata/',
+    studentAcademicRecords: '/v1/reports/student-academic-records/',
+    myAttendanceHistory: '/v1/reports/my-attendance-history/',
+    studentAttendanceHistory: '/v1/reports/student-attendance-history/',
     sf1: '/v1/reports/sf1/',
     sf2: '/v1/reports/sf2/',
     sf4: '/v1/reports/sf4/',

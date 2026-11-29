@@ -15,6 +15,7 @@ TEACHER_ATTENDANCE_STATUS_CHOICES = [
     ("LATE", "Late"),
     ("ABSENT", "Absent"),
     ("ON_OFFICIAL_PASS", "On Official Pass"),
+    ("ON_LEAVE", "On Leave"),
 ]
 
 ZONE_STATUS_CHOICES = [

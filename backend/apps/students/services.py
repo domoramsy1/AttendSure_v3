@@ -44,7 +44,7 @@ def _normalize_gender(raw_val: str) -> str:
     return "Male"
 
 
-VALID_ENROLLMENT_STATUSES = {"ENROLLED", "TRANSFERRED_IN", "TRANSFERRED_OUT", "DROPPED"}
+VALID_ENROLLMENT_STATUSES = {"ENROLLED", "TRANSFERRED_IN", "TRANSFERRED_OUT", "DROPPED", "COMPLETED"}
 
 
 def sync_student_enrollment(

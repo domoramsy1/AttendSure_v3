@@ -29,12 +29,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { useAuth } from '../context/AuthContext';
 import { useThemeMode } from '../context/ThemeContext';
+import { useOfflineSync } from '../context/OfflineSyncContext';
 import { useTeacherDutyLocation } from '../context/TeacherDutyLocationContext';
 import { AttendSureLogo } from '../branding/BrandLogos';
 import { apiClient } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
 import { getServerBaseUrl } from '../services/configService';
-import { getUnsyncedCount, syncOfflineQueue } from '../services/offlineQueue';
+import { cacheMobileClassLists } from '../services/offlineQueue';
 import { format12HourTime } from '../services/telemetryService';
 import { type ThemePalette } from '../constants/theme';
 import { TabType } from '../navigation/MainTabNavigator';
@@ -44,6 +45,7 @@ import {
   formatDistanceMeters,
   resolveMediaUrl,
 } from '../utils/helpers';
+import { SyncStatusBadge } from '../components/common/SyncStatusBadge';
 import CampusAlertModal from '../components/dashboard/CampusAlertModal';
 import DutyRightNowCard from '../components/dashboard/DutyRightNowCard';
 import DashboardQuickActions from '../components/dashboard/DashboardQuickActions';
@@ -145,6 +147,13 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
   const { user, refreshUser } = useAuth();
   const { palette, fonts, isDark } = useThemeMode();
   const {
+    isOnline: netOnline,
+    isSyncing: isSyncingQueue,
+    pendingQrCount: offlineCount,
+    syncNow,
+    refreshCounts,
+  } = useOfflineSync();
+  const {
     liveCoords,
     gpsError,
     boundary: sharedBoundary,
@@ -162,11 +171,10 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
   const [weekendRestEnabled, setWeekendRestEnabled] = useState<boolean>(false);
 
   const [refreshing, setRefreshing] = useState<boolean>(false);
-  const [isOnline, setIsOnline] = useState<boolean>(true);
-  const [isSyncingQueue, setIsSyncingQueue] = useState<boolean>(false);
-  const [offlineCount, setOfflineCount] = useState<number>(0);
+  const [apiReachable, setApiReachable] = useState<boolean>(true);
   const [lastSyncTime, setLastSyncTime] = useState<string>('');
   const [serverBase, setServerBase] = useState<string>('');
+  const isOnline = netOnline && apiReachable;
   const [logoFailed, setLogoFailed] = useState<boolean>(false);
   const [avatarFailed, setAvatarFailed] = useState<boolean>(false);
 
@@ -176,6 +184,10 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
 
   const isMounted = useRef<boolean>(true);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const syncNowRef = useRef(syncNow);
+  syncNowRef.current = syncNow;
+  const offlineCountRef = useRef<number>(offlineCount);
+  offlineCountRef.current = offlineCount;
   const appStateRef = useRef<AppStateStatus>(
     (AppState.currentState as AppStateStatus | null | undefined) || 'active'
   );
@@ -391,19 +403,12 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
 
   const flushOfflineRecords = useCallback(async () => {
     try {
-      if (isMounted.current) setIsSyncingQueue(true);
-      const res = await syncOfflineQueue();
-      const updatedCount = await getUnsyncedCount();
-      if (isMounted.current) {
-        setOfflineCount(updatedCount);
-        if (res.synced > 0) {
-          setIsOnline(true);
-        }
+      const res = await syncNowRef.current(false);
+      if (isMounted.current && res.synced > 0) {
+        setApiReachable(true);
       }
     } catch {
       // Keep unsynced count intact until next retry
-    } finally {
-      if (isMounted.current) setIsSyncingQueue(false);
     }
   }, []);
 
@@ -475,6 +480,32 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
       AsyncStorage.setItem('attendsure_cached_sections', JSON.stringify(normalized)).catch(
         () => {}
       );
+      if (rawList.length > 0) {
+        const offlinePeriods = rawList
+          .filter((item: any) => item && item.subject_code !== 'ADV' && Number(item.schedule_id || item.id) > 0)
+          .map((item: any) => ({
+            schedule_id: Number(item.schedule_id || item.id),
+            section_id: Number(item.section_id || 0),
+            section_name: String(item.section_name || item.name || 'Section'),
+            subject_code: String(item.subject_code || 'CLASS'),
+            subject_title: String(item.subject_title || item.subject_name || 'Class'),
+            time_display: String(item.time_display || ''),
+            day_of_week: String(item.day_of_week || 'ALL_WEEKDAYS'),
+            students: Array.isArray(item.students)
+              ? item.students.map((st: any) => ({
+                  student_id: Number(st.student_id || st.id || 0),
+                  lrn: String(st.lrn || ''),
+                  full_name: String(st.full_name || st.name || 'Student'),
+                  photo_url: st.photo_url ?? null,
+                  qr_token: st.qr_token ? String(st.qr_token) : undefined,
+                  qr_payload: st.qr_payload ? String(st.qr_payload) : undefined,
+                }))
+              : [],
+          }));
+        if (offlinePeriods.length > 0) {
+          void cacheMobileClassLists(offlinePeriods);
+        }
+      }
     }
 
     if (dtrRes.status === 'fulfilled' && dtrRes.value?.data) {
@@ -485,18 +516,16 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
       );
     }
 
-    setIsOnline(anySuccess);
-
-    const count = await getUnsyncedCount();
+    setApiReachable(anySuccess);
+    await refreshCounts();
     if (!isMounted.current || controller.signal.aborted) return;
 
-    setOfflineCount(count);
-    if (count > 0) {
+    if (anySuccess && offlineCountRef.current > 0) {
       void flushOfflineRecords();
     }
 
     setLastSyncTime(format12HourTime(new Date()));
-  }, [flushOfflineRecords, allowClassViews]);
+  }, [flushOfflineRecords, allowClassViews, refreshCounts]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -697,6 +726,9 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
           />
         }
       >
+        {/* Connection & Offline Queue Sync Status */}
+        <SyncStatusBadge />
+
         {/* Mock Location Notice */}
         {liveCoords?.mocked && (
           <View style={styles.locationNoticeCard}>

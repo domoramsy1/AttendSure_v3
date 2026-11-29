@@ -21,6 +21,7 @@ export default defineConfig({
     host: true,
     strictPort: false,
     allowedHosts: [
+      'attendsure.tailfda8ed.ts.net',
       '.attendsure.com.ph',
       '.trycloudflare.com',
       'localhost',

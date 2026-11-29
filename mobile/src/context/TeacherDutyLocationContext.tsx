@@ -181,6 +181,9 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
   children,
 }) => {
   const { user } = useAuth();
+  const userId = user?.id ?? null;
+  const userRef = useRef(user);
+  userRef.current = user;
 
   const [liveCoords, setLiveCoords] = useState<LiveGpsCoords | null>(null);
   const [boundary, setBoundary] = useState<CampusBoundarySnapshot | null>(null);
@@ -296,7 +299,7 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
 
   const transmitDutyHeartbeat = useCallback(
     async (coords?: LiveGpsCoords | null, force = false): Promise<void> => {
-      if (!isMountedRef.current || !user) return;
+      if (!isMountedRef.current || !userRef.current) return;
       if (!force && (!isOnDutyRef.current || appStateRef.current !== 'active')) {
         return;
       }
@@ -424,7 +427,7 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
         heartbeatInFlightRef.current = false;
       }
     },
-    [user, acceptSafeGpsReading, setLocalOnDuty]
+    [acceptSafeGpsReading, setLocalOnDuty]
   );
 
   const checkCampusNow = useCallback(
@@ -442,7 +445,8 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
   );
 
   const refreshCampusOverview = useCallback(async (): Promise<boolean> => {
-    if (!user) return false;
+    const activeUser = userRef.current;
+    if (!activeUser) return false;
 
     const now = Date.now();
     if (overviewInFlightRef.current && now - lastOverviewFetchRef.current < OVERVIEW_DEDUPE_MS) {
@@ -454,7 +458,8 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
     overviewAbortRef.current = controller;
     lastOverviewFetchRef.current = now;
 
-    const requestPromise = (async (): Promise<boolean> => {
+    let requestPromise: Promise<boolean> | null = null;
+    requestPromise = (async (): Promise<boolean> => {
       try {
         const [overviewRes, storedDuty] = await Promise.all([
           apiClient.get(ENDPOINTS.CAMPUS_OVERVIEW, { signal: controller.signal }).catch(() => null),
@@ -481,15 +486,15 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
             const ownRow =
               rows.find(
                 (t) =>
-                  (user.teacher_id &&
-                    (Number(t.teacher_id) === Number(user.teacher_id) ||
-                      Number(t.id) === Number(user.teacher_id))) ||
-                  (user.id && t.user_id && Number(t.user_id) === Number(user.id)) ||
-                  (user.employee_id &&
+                  (activeUser.teacher_id &&
+                    (Number(t.teacher_id) === Number(activeUser.teacher_id) ||
+                      Number(t.id) === Number(activeUser.teacher_id))) ||
+                  (activeUser.id && t.user_id && Number(t.user_id) === Number(activeUser.id)) ||
+                  (activeUser.employee_id &&
                     t.employee_id &&
-                    String(t.employee_id).toLowerCase() === String(user.employee_id).toLowerCase())
+                    String(t.employee_id).toLowerCase() === String(activeUser.employee_id).toLowerCase())
               ) ||
-              (rows.length === 1 && String(user.role || '').toUpperCase() === 'TEACHER'
+              (rows.length === 1 && String(activeUser.role || '').toUpperCase() === 'TEACHER'
                 ? rows[0]
                 : undefined);
 
@@ -520,7 +525,7 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
 
     overviewInFlightRef.current = requestPromise;
     return requestPromise;
-  }, [user]);
+  }, []);
 
   // Clean up pending requests when unmounted
   useEffect(() => {
@@ -533,7 +538,7 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
 
   // Load saved boundary, sync live duty state, and wipe local data on sign-out
   useEffect(() => {
-    if (!user) {
+    if (!userId) {
       isOnDutyRef.current = false;
       anchorCoordsRef.current = null;
       lastHeartbeatSentRef.current = 0;
@@ -576,7 +581,8 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
       if (wasInactive && activeNow && isMountedRef.current) {
         void refreshCampusOverview().then((onDutyNow) => {
           if (onDutyNow && isMountedRef.current) {
-            void transmitDutyHeartbeat(null, true);
+            // Respect the 45-second interval so pulling down quick settings never bursts pings
+            void transmitDutyHeartbeat(null, false);
           }
         });
       }
@@ -590,11 +596,11 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
       appSub.remove();
       attSub.remove();
     };
-  }, [user, refreshCampusOverview, transmitDutyHeartbeat]);
+  }, [userId, refreshCampusOverview, transmitDutyHeartbeat]);
 
   // Single foreground GPS watcher with fast initial lock and jump filtering
   useEffect(() => {
-    if (!user || !isAppActive) return;
+    if (!userId || !isAppActive) return;
 
     let subscription: Location.LocationSubscription | null = null;
     let active = true;
@@ -670,11 +676,11 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
         subscription = null;
       }
     };
-  }, [user, isAppActive, acceptSafeGpsReading]);
+  }, [userId, isAppActive, acceptSafeGpsReading]);
 
   // Single adaptive foreground heartbeat timer (runs only while on duty and app is open)
   useEffect(() => {
-    if (!user || !isOnDuty || !isAppActive) return;
+    if (!userId || !isOnDuty || !isAppActive) return;
 
     const timer = setInterval(() => {
       if (isMountedRef.current && isOnDutyRef.current && appStateRef.current === 'active') {
@@ -683,7 +689,7 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
     }, ADAPTIVE_PING_INTERVAL_MS);
 
     return () => clearInterval(timer);
-  }, [user, isOnDuty, isAppActive, transmitDutyHeartbeat]);
+  }, [userId, isOnDuty, isAppActive, transmitDutyHeartbeat]);
 
   const localDistanceMeters = useMemo(() => {
     if (!liveCoords || boundary?.latitude === null || boundary?.longitude === null || !boundary) {

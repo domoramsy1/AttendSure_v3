@@ -35,7 +35,11 @@ from .services import (
 
 
 class ScanThrottle(UserRateThrottle):
-    scope = "scan_ping"
+    scope = "qr_scan"
+
+
+class OfflineSyncThrottle(UserRateThrottle):
+    scope = "offline_sync"
 
 
 class ScanStudentQrView(APIView):
@@ -55,7 +59,7 @@ class ScanStudentQrView(APIView):
             user=request.user,
             raw_qr=str(raw_qr),
             period_id=int(period_id) if (period_id and str(period_id).isdigit()) else None,
-            client_scan_uuid=request.data.get("client_scan_uuid"),
+            client_scan_uuid=request.data.get("client_event_id") or request.data.get("client_scan_uuid"),
             latitude=request.data.get("latitude"),
             longitude=request.data.get("longitude"),
             accuracy=request.data.get("accuracy"),
@@ -68,12 +72,20 @@ class ScanStudentQrView(APIView):
 
 class OfflineQrSyncView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsTeacherOrLeader]
-    throttle_classes = [ScanThrottle]
+    throttle_classes = [OfflineSyncThrottle]
 
     def post(self, request):
-        scans = request.data.get("scans") or []
-        if not isinstance(scans, list) or not scans:
-            return Response({"error": "Non-empty scans list is required."}, status=status.HTTP_400_BAD_REQUEST)
+        scans = request.data.get("scans")
+        if not isinstance(scans, list) or len(scans) == 0:
+            return Response(
+                {"error": "A non-empty list of scans is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(scans) > 500:
+            return Response(
+                {"error": "At most 500 offline scans can be synced per request."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         return Response(sync_offline_qr_scans(user=request.user, raw_scans=scans))
 
 

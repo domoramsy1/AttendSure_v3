@@ -19,6 +19,12 @@ export const TEACHER_DUTY_LOCATION_TASK = 'ATTENDSURE_TEACHER_DUTY_GPS_TASK';
 export const TEACHER_ON_DUTY_KEY = 'attendsure_teacher_on_duty';
 
 const BACKGROUND_TIME_INTERVAL_MS = 60000;
+const MIN_BACKGROUND_PING_GAP_MS = 45000;
+const BG_RATE_LIMIT_BACKOFF_MS = 60000;
+
+let bgLocationInFlight = false;
+let lastBgPingAttemptMs = 0;
+let bgRateLimitedUntilMs = 0;
 
 export interface PhoneTelemetryPayload {
   latitude: number;
@@ -153,7 +159,7 @@ export async function collectPhoneTelemetry(
   };
 }
 
-type PostOutcome = 'OK' | 'DROP' | 'AUTH_EXPIRED' | 'RETRY';
+type PostOutcome = 'OK' | 'DROP' | 'AUTH_EXPIRED' | 'RATE_LIMITED' | 'RETRY';
 
 async function postSinglePing(
   apiBaseUrl: string,
@@ -181,6 +187,7 @@ async function postSinglePing(
 
     if (response.ok) return 'OK';
     if (response.status === 401) return 'AUTH_EXPIRED';
+    if (response.status === 429) return 'RATE_LIMITED';
     if (
       response.status === 400 ||
       response.status === 403 ||
@@ -202,41 +209,64 @@ export async function flushQueuedTeacherPings(): Promise<void> {
 }
 
 async function handleIncomingLocation(location: Location.LocationObject): Promise<void> {
-  const isOnDuty = await isTeacherOnDutyStored();
-  if (!isOnDuty) {
-    await stopTeacherBackgroundTracking();
+  const now = Date.now();
+  if (bgLocationInFlight) return;
+  if (now < bgRateLimitedUntilMs) return;
+  if (lastBgPingAttemptMs !== 0 && now - lastBgPingAttemptMs < MIN_BACKGROUND_PING_GAP_MS) {
     return;
   }
 
-  // Never transmit or queue mocked / fake GPS fixes
-  if (location.mocked) return;
-  if (typeof location.coords.accuracy === 'number' && location.coords.accuracy > 250) {
-    return;
-  }
+  bgLocationInFlight = true;
+  lastBgPingAttemptMs = now;
 
-  const payload = await collectPhoneTelemetry(location, 'BACKGROUND_TASK');
-  const [apiBaseUrl, authToken] = await Promise.all([
-    readResolvedServerBase(),
-    getValidAccessToken(false),
-  ]);
-
-  if (!apiBaseUrl || !authToken || !isJwtString(authToken)) {
-    await enqueueOfflineHeartbeat({ ...payload, ping_source: 'OFFLINE_QUEUE' });
-    return;
-  }
-
-  await flushUnifiedOfflineGpsPings();
-
-  let outcome = await postSinglePing(apiBaseUrl, authToken, payload);
-  if (outcome === 'AUTH_EXPIRED') {
-    const refreshed = await getValidAccessToken(true);
-    if (refreshed && isJwtString(refreshed)) {
-      outcome = await postSinglePing(apiBaseUrl, refreshed, payload);
+  try {
+    const isOnDuty = await isTeacherOnDutyStored();
+    if (!isOnDuty) {
+      await stopTeacherBackgroundTracking();
+      return;
     }
-  }
 
-  if (outcome === 'RETRY' || outcome === 'AUTH_EXPIRED') {
-    await enqueueOfflineHeartbeat({ ...payload, ping_source: 'OFFLINE_QUEUE' });
+    // Never transmit or queue mocked / fake GPS fixes
+    if (location.mocked) return;
+    if (typeof location.coords.accuracy === 'number' && location.coords.accuracy > 250) {
+      return;
+    }
+
+    const payload = await collectPhoneTelemetry(location, 'BACKGROUND_TASK');
+    const [apiBaseUrl, authToken] = await Promise.all([
+      readResolvedServerBase(),
+      getValidAccessToken(false),
+    ]);
+
+    if (!apiBaseUrl || !authToken || !isJwtString(authToken)) {
+      await enqueueOfflineHeartbeat({ ...payload, ping_source: 'OFFLINE_QUEUE' });
+      return;
+    }
+
+    let outcome = await postSinglePing(apiBaseUrl, authToken, payload);
+    if (outcome === 'AUTH_EXPIRED') {
+      const refreshed = await getValidAccessToken(true);
+      if (refreshed && isJwtString(refreshed)) {
+        outcome = await postSinglePing(apiBaseUrl, refreshed, payload);
+      }
+    }
+
+    if (outcome === 'RATE_LIMITED') {
+      // Back off cleanly without stuffing the offline queue
+      bgRateLimitedUntilMs = Date.now() + BG_RATE_LIMIT_BACKOFF_MS;
+      return;
+    }
+
+    if (outcome === 'OK') {
+      await flushUnifiedOfflineGpsPings();
+      return;
+    }
+
+    if (outcome === 'RETRY' || outcome === 'AUTH_EXPIRED') {
+      await enqueueOfflineHeartbeat({ ...payload, ping_source: 'OFFLINE_QUEUE' });
+    }
+  } finally {
+    bgLocationInFlight = false;
   }
 }
 
@@ -293,9 +323,9 @@ export async function startTeacherBackgroundTracking(): Promise<{
   await Location.startLocationUpdatesAsync(TEACHER_DUTY_LOCATION_TASK, {
     accuracy: Location.Accuracy.Balanced,
     timeInterval: BACKGROUND_TIME_INTERVAL_MS,
-    distanceInterval: 0,
+    distanceInterval: 15,
     deferredUpdatesInterval: BACKGROUND_TIME_INTERVAL_MS,
-    deferredUpdatesDistance: 0,
+    deferredUpdatesDistance: 15,
     pausesUpdatesAutomatically: false,
     showsBackgroundLocationIndicator: true,
     foregroundService: {

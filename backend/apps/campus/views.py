@@ -35,7 +35,7 @@ from .services import (
 
 
 class GpsPingThrottle(UserRateThrottle):
-    scope = "scan_ping"
+    scope = "gps_ping"
 
 
 class CampusOverviewView(APIView):

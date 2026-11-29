@@ -31,6 +31,8 @@ export type MobileTabId =
   | 'settings'
   | 'sardo_safety'
   | 'dtr'
+  | 'my_attendance_history'
+  | 'student_attendance_history'
   | 'help';
 
 export interface PermissionUser {
@@ -183,7 +185,14 @@ export function canDeleteStudents(user?: PermissionUser | null): boolean {
 
 /** Mobile Tab Visibility Guard */
 export function canViewTab(user: PermissionUser | null | undefined, tab: MobileTabId): boolean {
-  if (tab === 'class_list' || tab === 'students' || tab === 'sardo_safety') return canViewClassList(user);
+  if (
+    tab === 'class_list' ||
+    tab === 'students' ||
+    tab === 'sardo_safety' ||
+    tab === 'student_attendance_history'
+  ) {
+    return canViewClassList(user);
+  }
   if (tab === 'teachers') return canViewTeacherDirectory(user);
   if (tab === 'schedules') return canViewAcademicSetup(user);
   if (tab === 'users') return canManageUsers(user);

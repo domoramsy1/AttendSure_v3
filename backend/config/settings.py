@@ -52,7 +52,7 @@ ALLOWED_HOSTS = [
     h.strip()
     for h in os.getenv(
         "ALLOWED_HOSTS",
-        "localhost,127.0.0.1,[::1],testserver,10.0.2.2,.attendsure.ph,.attendsure.com.ph,.trycloudflare.com",
+        "localhost,127.0.0.1,[::1],testserver,10.0.2.2,attendsure.tailfda8ed.ts.net,.attendsure.ph,.attendsure.com.ph,.trycloudflare.com",
     ).split(",")
     if h.strip() and h.strip() != "*"
 ]
@@ -64,6 +64,7 @@ if DEBUG or "test" in sys.argv:
         "[::1]",
         "testserver",
         "10.0.2.2",
+        "attendsure.tailfda8ed.ts.net",
         *_DETECTED_LAN_IPS,
     ):
         if _safe_host not in ALLOWED_HOSTS:
@@ -73,9 +74,9 @@ CSRF_TRUSTED_ORIGINS = [
     o.strip()
     for o in os.getenv(
         "CSRF_TRUSTED_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8081,http://127.0.0.1:8081,http://macasandig.attendsure.com.ph,https://macasandig.attendsure.com.ph",
+        "https://attendsure.tailfda8ed.ts.net,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8081,http://127.0.0.1:8081,http://macasandig.attendsure.com.ph,https://macasandig.attendsure.com.ph",
     ).split(",")
-    if o.strip()
+    if o.strip() and o.strip() != "*"
 ]
 
 INSTALLED_APPS = [
@@ -224,8 +225,11 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "anon": "60/minute",
         "login": "10/minute",
-        "user": "300/minute",
-        "scan_ping": "60/minute",
+        "user": "600/minute",
+        "scan_ping": "240/minute",
+        "qr_scan": "240/minute",
+        "offline_sync": "120/minute",
+        "gps_ping": "120/minute",
     },
 }
 
@@ -239,6 +243,7 @@ SIMPLE_JWT = {
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_CREDENTIALS = True
 _DEFAULT_CORS_ORIGINS = (
+    "https://attendsure.tailfda8ed.ts.net,"
     "http://localhost:5173,"
     "http://127.0.0.1:5173,"
     "http://localhost:5174,"

@@ -16,6 +16,7 @@ import { useCopyFeedback } from '../../utils/clipboard';
 import { ProfileAvatar } from '../common/ProfileAvatar';
 import { QrCodeSvg, buildQrSvgDataUri } from '../common/QrCodeSvg';
 import { PageSetupModal } from '../common/PageSetupModal';
+import { SyncStatusBadge } from '../common/SyncStatusBadge';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import {
@@ -303,6 +304,8 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <SyncStatusBadge isSystemOnline={isSystemOnline} />
+
           <div
             title="Philippine Department of Education School Operations Mode"
             style={{

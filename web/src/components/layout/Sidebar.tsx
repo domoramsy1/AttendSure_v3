@@ -31,6 +31,9 @@ import {
   QrCode,
   LayoutGrid,
   HelpCircle,
+  History,
+  FileText,
+  ClipboardList,
 } from 'lucide-react';
 
 export type NavItemKey =
@@ -40,6 +43,9 @@ export type NavItemKey =
   | 'my-classes'
   | 'advisory-monitor'
   | 'students'
+  | 'academic-records'
+  | 'student-attendance-history'
+  | 'my-attendance-history'
   | 'teachers'
   | 'users'
   | 'gate-passes'
@@ -154,6 +160,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
           { key: 'my-classes', label: t('nav_my_classes', 'My Classes'), icon: <BookOpen size={17} /> },
           { key: 'advisory-monitor', label: t('nav_advisory', 'Advisory'), icon: <LayoutGrid size={17} /> },
           { key: 'students', label: t('nav_students', 'Students'), icon: <GraduationCap size={17} /> },
+          { key: 'academic-records', label: t('nav_academic_records', 'Academic Records'), icon: <FileText size={17} /> },
+          {
+            key: 'student-attendance-history',
+            label: t('nav_student_att_history', 'Student Attendance'),
+            icon: <ClipboardList size={17} />,
+          },
           { key: 'teachers', label: t('nav_teachers', 'Teachers'), icon: <Users size={17} /> },
           { key: 'schedules', label: t('nav_schedules', 'Academic Setup'), icon: <CalendarDays size={17} /> },
         ],
@@ -167,6 +179,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             key: 'dtr',
             label: isTeacherOnly ? t('nav_my_dtr', 'My DTR') : t('nav_dtr_deped', 'DTR'),
             icon: <Clock size={17} />,
+          },
+          {
+            key: 'my-attendance-history',
+            label: t('nav_my_att_history', 'My Attendance'),
+            icon: <History size={17} />,
           },
         ],
       },

@@ -205,6 +205,12 @@ export const MenuScreen: React.FC<MenuScreenProps> = ({ onSelectScreen }) => {
             icon: 'book-outline' as keyof typeof Ionicons.glyphMap,
           },
           {
+            key: 'student_attendance_history' as TabType,
+            title: 'Student Attendance History',
+            sub: 'All-time class list & per-student attendance timelines',
+            icon: 'clipboard-outline' as keyof typeof Ionicons.glyphMap,
+          },
+          {
             key: 'sardo_safety' as TabType,
             title: 'SARDO & Campus Safety',
             sub: 'Dropout early-warning, emergency roll-call & division export',
@@ -263,6 +269,12 @@ export const MenuScreen: React.FC<MenuScreenProps> = ({ onSelectScreen }) => {
       title: 'Daily Time Record (Form 48)',
       sub: 'View and submit monthly hours',
       icon: 'time-outline',
+    },
+    {
+      key: 'my_attendance_history',
+      title: 'My Attendance History',
+      sub: 'View all personal attendance logs from start to present',
+      icon: 'calendar-outline',
     },
     ...(allowReports
       ? [

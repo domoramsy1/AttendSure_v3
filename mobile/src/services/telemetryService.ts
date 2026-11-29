@@ -12,7 +12,6 @@ import { formatTime12h } from '../utils/formatters';
 import { getOrCreateDeviceUuid, getHardwareDeviceUuid } from './deviceService';
 import {
   enqueueOfflineHeartbeat,
-  syncOfflineQueue,
   QueuedCampusPingPayload,
 } from './offlineQueue';
 import type { CampusPingResponse } from '../types';
@@ -34,7 +33,10 @@ function getNetworkModule(): typeof NetworkType | null {
 }
 
 let lastSentTimestamp = 0;
+let livePingInFlight = false;
+let livePingRateLimitedUntil = 0;
 export const ADAPTIVE_PING_INTERVAL_MS = 45000;
+const MIN_FORCED_PING_GAP_MS = 10000;
 
 export { getOrCreateDeviceUuid, getHardwareDeviceUuid };
 
@@ -186,9 +188,18 @@ export const sendLiveHeartbeat = async (
   force = false
 ): Promise<HeartbeatResponse> => {
   const now = Date.now();
-  if (!force && now - lastSentTimestamp < ADAPTIVE_PING_INTERVAL_MS && lastSentTimestamp !== 0) {
+  if (livePingInFlight) {
     return { zone_status: 'THROTTLED' };
   }
+  if (now < livePingRateLimitedUntil) {
+    return { zone_status: 'THROTTLED' };
+  }
+  const minGap = force ? MIN_FORCED_PING_GAP_MS : ADAPTIVE_PING_INTERVAL_MS;
+  if (lastSentTimestamp !== 0 && now - lastSentTimestamp < minGap) {
+    return { zone_status: 'THROTTLED' };
+  }
+  livePingInFlight = true;
+  try {
 
   let lat: number | undefined;
   let lng: number | undefined;
@@ -283,14 +294,17 @@ export const sendLiveHeartbeat = async (
       timeout: 8000,
     });
     lastSentTimestamp = now;
-    // Unified sync handles QR scans, offline GPS pings, and general queued actions together
-    void syncOfflineQueue().catch(() => {});
     return {
       ...res.data,
       isQueuedOffline: false,
     };
   } catch (err: unknown) {
     const httpStatus = (err as { response?: { status?: number } })?.response?.status;
+
+    if (httpStatus === 429) {
+      livePingRateLimitedUntil = Date.now() + 60000;
+      return { zone_status: 'THROTTLED', isQueuedOffline: false };
+    }
 
     if (httpStatus === 401) {
       throw new Error(
@@ -307,11 +321,19 @@ export const sendLiveHeartbeat = async (
       );
     }
 
-    const offlinePayload: QueuedCampusPingPayload = {
-      ...pingPayload,
-      ping_source: 'OFFLINE_QUEUE',
-    };
-    await enqueueOfflineHeartbeat(offlinePayload);
-    return { isQueuedOffline: true };
+    // Only save to offline queue when genuinely offline / unreachable (no HTTP response)
+    if (!httpStatus) {
+      const offlinePayload: QueuedCampusPingPayload = {
+        ...pingPayload,
+        ping_source: 'OFFLINE_QUEUE',
+      };
+      await enqueueOfflineHeartbeat(offlinePayload);
+      return { isQueuedOffline: true };
+    }
+
+    return { zone_status: 'THROTTLED', isQueuedOffline: false };
+  }
+  } finally {
+    livePingInFlight = false;
   }
 };

@@ -54,7 +54,9 @@ import {
   Phone,
   AlertCircle,
   BookOpen,
+  FileText,
   GraduationCap,
+  History,
 } from 'lucide-react';
 
 const sanitizeInput = (raw: string, maxLength = 150): string =>
@@ -900,6 +902,36 @@ export const StudentsTab: React.FC = () => {
 
                       <td style={{ ...ui.td, textAlign: 'right' }}>
                         <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              window.dispatchEvent(
+                                new CustomEvent('attendsure:navigate', {
+                                  detail: { tab: 'academic-records', studentId: row.id },
+                                })
+                              )
+                            }
+                            title="View Academic Record & Class Load Slip"
+                            style={{ ...ui.btnSecondary, padding: '6px 8px' }}
+                          >
+                            <FileText size={14} color={brand.primary} />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              window.dispatchEvent(
+                                new CustomEvent('attendsure:navigate', {
+                                  detail: { tab: 'student-attendance-history', studentId: row.id },
+                                })
+                              )
+                            }
+                            title="View Student Attendance History"
+                            style={{ ...ui.btnSecondary, padding: '6px 8px' }}
+                          >
+                            <History size={14} color={brand.secondary} />
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => setBadgeStudent(row)}

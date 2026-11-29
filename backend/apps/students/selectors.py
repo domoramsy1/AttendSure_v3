@@ -15,7 +15,14 @@ from common.qr_signer import sign_student_qr
 from .models import ACTIVE_ENROLLMENT_STATUSES, Enrollment, Student
 
 
-def get_students_for_user(*, user, search: str = "", section_id: int | None = None):
+def get_students_for_user(
+    *,
+    user,
+    search: str = "",
+    section_id: int | None = None,
+    grade_level_id: int | None = None,
+    school_year_id: int | None = None,
+):
     active_enrollments = Prefetch(
         "enrollments",
         queryset=Enrollment.objects.select_related(
@@ -36,13 +43,14 @@ def get_students_for_user(*, user, search: str = "", section_id: int | None = No
     qs = (
         Student.objects.select_related("location")
         .prefetch_related(active_enrollments)
-        .order_by("last_name", "first_name")
+        .order_by("last_name", "first_name", "middle_name", "lrn")
     )
 
     if search:
         qs = qs.filter(
             Q(lrn__icontains=search)
             | Q(first_name__icontains=search)
+            | Q(middle_name__icontains=search)
             | Q(last_name__icontains=search)
         )
     if section_id:
@@ -50,6 +58,13 @@ def get_students_for_user(*, user, search: str = "", section_id: int | None = No
             enrollments__section_id=section_id,
             enrollments__status__in=ACTIVE_ENROLLMENT_STATUSES,
         )
+    if grade_level_id:
+        qs = qs.filter(
+            enrollments__section__grade_level_id=grade_level_id,
+            enrollments__status__in=ACTIVE_ENROLLMENT_STATUSES,
+        )
+    if school_year_id:
+        qs = qs.filter(enrollments__section__school_year_id=school_year_id)
     if not is_school_leader(user):
         teacher = resolve_teacher_for_user(user)
         if not teacher or not teacher.can_handle_classes:

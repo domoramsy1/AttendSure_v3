@@ -10,6 +10,7 @@ from rest_framework.views import APIView
 from apps.accounts.models import TeacherProfile
 from common.audit import AuditedModelViewSet, record_audit_log
 from common.permissions import IsSystemAdminOrReadOnly, IsTeacherOrLeader, is_system_admin
+from common.sorting import sort_sections
 from .models import GradeLevel, Room, SchoolHoliday, SchoolSettings, SchoolYear, Section, Subject
 from .selectors import (
     SCHOOL_META_CACHE_KEY,
@@ -275,7 +276,27 @@ class SectionViewSet(AuditedModelViewSet):
             self.action in ("retrieve", "update", "partial_update", "destroy")
             or str(self.request.query_params.get("include_inactive", "")).lower() in ("1", "true", "yes")
         )
-        return get_sections_for_user(self.request.user, include_inactive=include_inactive)
+        qs = get_sections_for_user(self.request.user, include_inactive=include_inactive)
+        sy_id = _parse_optional_int(
+            self.request.query_params.get("school_year_id") or self.request.query_params.get("school_year")
+        )
+        if sy_id:
+            qs = qs.filter(school_year_id=sy_id)
+        gl_id = _parse_optional_int(
+            self.request.query_params.get("grade_level_id") or self.request.query_params.get("grade_level")
+        )
+        if gl_id:
+            qs = qs.filter(grade_level_id=gl_id)
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        ordered = sort_sections(self.filter_queryset(self.get_queryset()))
+        page = self.paginate_queryset(ordered)
+        if page is not None:
+            serializer = self.get_serializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
+        serializer = self.get_serializer(ordered, many=True)
+        return Response(serializer.data)
 
     def perform_create(self, serializer):
         instance = serializer.save()

@@ -1,10 +1,5 @@
-// AttendSure Mobile - Config Service
+// AttendSure Mobile - Server Address Configuration
 // File: D:\AttendSure_V3\mobile\src\services\configService.ts
-
-/**
- * AttendSure - Mobile Server Discovery & URL Security Service
- * File: mobile/src/services/configService.ts
- */
 
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -13,12 +8,10 @@ export const SERVER_URL_STORAGE_KEY = 'attendsure_server_base_url';
 const CUSTOM_SERVER_URL_KEY = 'attendsure_custom_server_url';
 const CACHE_TTL_MS = 15 * 60 * 1000;
 
+export const PRODUCTION_SERVER_URL = 'https://attendsure.tailfda8ed.ts.net';
+
 const DANGEROUS_SCHEME_RE = /^(javascript|data|file|vbscript|blob|about):/i;
 const ANY_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
-
-function getLoopbackFallback(): string {
-  return Platform.OS === 'android' ? 'http://10.0.2.2:8000' : 'http://127.0.0.1:8000';
-}
 
 function stripControlChars(value: string): string {
   return value.replace(/[\u0000-\u001F\u007F]/g, '').trim();
@@ -26,7 +19,6 @@ function stripControlChars(value: string): string {
 
 function normalizeAccidentalExpoUrl(raw: string): string {
   let s = stripControlChars(raw);
-  // Fix accidental "http://exp://192.168.x.x:8081:8000" or "exp://192.168.x.x:8081"
   s = s.replace(/^https?:\/\/exp:\/\//i, 'http://').replace(/^exp:\/\//i, 'http://');
   s = s.replace(/:8081:8000$/i, ':8000');
   return s;
@@ -43,7 +35,7 @@ export function isValidServerUrl(url?: string | null): boolean {
   }
 
   try {
-    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     const parsed = new URL(normalized);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     if (!parsed.hostname || parsed.hostname === 'exp') return false;
@@ -55,17 +47,16 @@ export function isValidServerUrl(url?: string | null): boolean {
 }
 
 export function cleanUrl(rawUrl?: string | null): string {
-  const fallback = getLoopbackFallback();
   if (!rawUrl || typeof rawUrl !== 'string') {
-    return fallback;
+    return PRODUCTION_SERVER_URL;
   }
 
   const sanitized = normalizeAccidentalExpoUrl(rawUrl);
   if (!sanitized || DANGEROUS_SCHEME_RE.test(sanitized)) {
-    return fallback;
+    return PRODUCTION_SERVER_URL;
   }
   if (ANY_SCHEME_RE.test(sanitized) && !/^https?:\/\//i.test(sanitized)) {
-    return fallback;
+    return PRODUCTION_SERVER_URL;
   }
 
   let trimmed = sanitized
@@ -74,26 +65,47 @@ export function cleanUrl(rawUrl?: string | null): string {
     .replace(/\/+$/, '');
 
   if (!/^https?:\/\//i.test(trimmed)) {
-    trimmed = `http://${trimmed}`;
+    trimmed = `https://${trimmed}`;
   }
 
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return fallback;
+      return PRODUCTION_SERVER_URL;
     }
     if (!parsed.hostname || parsed.hostname === 'exp') {
-      return fallback;
+      return PRODUCTION_SERVER_URL;
     }
     return trimmed;
   } catch {
-    return fallback;
+    return PRODUCTION_SERVER_URL;
   }
 }
 
 export const sanitizeUrl = cleanUrl;
 
+function getConfiguredProductionUrl(): string {
+  const envUrl =
+    process.env.EXPO_PUBLIC_API_BASE_URL ||
+    process.env.EXPO_PUBLIC_API_URL ||
+    '';
+
+  if (envUrl && isValidServerUrl(envUrl)) {
+    const cleaned = cleanUrl(envUrl);
+    const isLocalOnly =
+      cleaned.includes('127.0.0.1') ||
+      cleaned.includes('localhost') ||
+      cleaned.includes('10.0.2.2');
+    if (!isLocalOnly || __DEV__) {
+      return cleaned;
+    }
+  }
+
+  return PRODUCTION_SERVER_URL;
+}
+
 export function getMetroHostIp(): string | null {
+  if (!__DEV__) return null;
   try {
     const Constants = require('expo-constants').default;
     const hostUri =
@@ -121,37 +133,28 @@ export function getMetroHostIp(): string | null {
 }
 
 export function getCandidateServers(): string[] {
-  const candidates: string[] = [];
-  const isNativeMobile = Platform.OS === 'android' || Platform.OS === 'ios';
+  const productionUrl = getConfiguredProductionUrl();
 
-  // 1. Live Expo Go Metro Bundler Host IP (always matches laptop's current Wi-Fi IP!)
+  // Installed APK builds always connect directly to the permanent school server
+  if (!__DEV__) {
+    return [productionUrl];
+  }
+
+  const candidates: string[] = [productionUrl];
   const metroIp = getMetroHostIp();
   if (metroIp && isValidServerUrl(`http://${metroIp}:8000`)) {
-    candidates.push(cleanUrl(`http://${metroIp}:8000`));
+    candidates.unshift(cleanUrl(`http://${metroIp}:8000`));
   }
 
-  // 2. Environment variable from mobile/.env
-  const envUrl = process.env.EXPO_PUBLIC_API_BASE_URL;
-  if (envUrl && isValidServerUrl(envUrl)) {
-    const cleanedEnv = cleanUrl(envUrl);
-    const isLoopback = cleanedEnv.includes('127.0.0.1') || cleanedEnv.includes('localhost');
-    if (!isNativeMobile || !isLoopback) {
-      candidates.push(cleanedEnv);
-    }
-  }
-
-  // 3. Web / Android Emulator loopback fallback
-  if (!isNativeMobile) {
+  if (Platform.OS === 'web') {
     candidates.push('http://127.0.0.1:8000');
-  } else if (Platform.OS === 'android') {
-    candidates.push('http://10.0.2.2:8000');
   }
 
   return Array.from(new Set(candidates.filter((u) => Boolean(u && isValidServerUrl(u)))));
 }
 
 export function getDefaultBaseUrl(): string {
-  return getCandidateServers()[0] || getLoopbackFallback();
+  return getCandidateServers()[0] || PRODUCTION_SERVER_URL;
 }
 
 export const DEFAULT_SERVER_URL = getDefaultBaseUrl();
@@ -204,12 +207,7 @@ export async function purgeLegacySchoolCacheOnce(): Promise<void> {
       ]);
     }
 
-    // Also clear any broken exp:// URL saved previously in AsyncStorage
-    const savedCustom = await AsyncStorage.getItem(CUSTOM_SERVER_URL_KEY);
-    if (savedCustom && (savedCustom.includes('exp://') || savedCustom.includes(':8081'))) {
-      await AsyncStorage.multiRemove([SERVER_URL_STORAGE_KEY, CUSTOM_SERVER_URL_KEY]);
-    }
-
+    await AsyncStorage.multiRemove([SERVER_URL_STORAGE_KEY, CUSTOM_SERVER_URL_KEY]);
     await AsyncStorage.setItem(LEGACY_STORAGE_PURGE_KEY, 'true');
   } catch {}
 }
@@ -217,18 +215,18 @@ export async function purgeLegacySchoolCacheOnce(): Promise<void> {
 async function runServerDiscovery(): Promise<string> {
   await purgeLegacySchoolCacheOnce();
 
-  const customUrl = await AsyncStorage.getItem(CUSTOM_SERVER_URL_KEY).catch(() => null);
-  const candidates = getCandidateServers();
-
-  if (customUrl && isValidServerUrl(customUrl)) {
-    const cleanedCustom = cleanUrl(customUrl);
-    if (!candidates.includes(cleanedCustom)) {
-      candidates.unshift(cleanedCustom);
-    }
+  // Installed APK builds always use the locked school server address immediately
+  if (!__DEV__) {
+    const lockedUrl = getConfiguredProductionUrl();
+    cachedUrl = lockedUrl;
+    lastCacheTime = Date.now();
+    AsyncStorage.setItem(SERVER_URL_STORAGE_KEY, lockedUrl).catch(() => {});
+    return lockedUrl;
   }
 
+  const candidates = getCandidateServers();
   if (candidates.length === 0) {
-    cachedUrl = getDefaultBaseUrl();
+    cachedUrl = PRODUCTION_SERVER_URL;
     lastCacheTime = Date.now();
     return cachedUrl;
   }
@@ -251,18 +249,6 @@ async function runServerDiscovery(): Promise<string> {
       clearTimeout(timeoutId);
     }
   };
-
-  if (customUrl && isValidServerUrl(customUrl)) {
-    const cleanedCustom = cleanUrl(customUrl);
-    try {
-      const okUrl = await probeServer(cleanedCustom);
-      cachedUrl = okUrl;
-      lastCacheTime = Date.now();
-      return okUrl;
-    } catch {
-      // Fall through to auto-detected Metro LAN candidates if old custom IP changed
-    }
-  }
 
   const activeControllers: AbortController[] = [];
   const abortAllProbes = () => {
@@ -288,7 +274,7 @@ async function runServerDiscovery(): Promise<string> {
     return fastestUrl;
   } catch {
     abortAllProbes();
-    const fallback = candidates[0];
+    const fallback = getConfiguredProductionUrl();
     cachedUrl = fallback;
     lastCacheTime = Date.now();
     return fallback;
@@ -316,6 +302,9 @@ export async function getServerBaseUrl(): Promise<string> {
 }
 
 export async function setServerBaseUrl(newUrl: string): Promise<boolean> {
+  if (!__DEV__) {
+    return false;
+  }
   if (!isValidServerUrl(newUrl)) {
     throw new Error('Please enter a valid web address starting with http:// or https://.');
   }
@@ -374,7 +363,7 @@ export async function testServerConnection(
     if (response.status >= 200 && response.status < 400) {
       return { ok: true, message: `Connected to school server (${pingMs}ms)`, pingMs };
     }
-    return { ok: false, message: `Server replied with status ${response.status}`, pingMs };
+    return { ok: false, message: `School server replied with status ${response.status}`, pingMs };
   } catch (err: unknown) {
     const pingMs = Date.now() - startTime;
     const isAbort =
@@ -385,8 +374,8 @@ export async function testServerConnection(
     return {
       ok: false,
       message: isAbort
-        ? 'Connection timed out. Check Windows Firewall on port 8000.'
-        : 'Cannot reach school server. Verify phone & laptop are on the same Wi-Fi.',
+        ? 'Connection timed out. Please check your internet connection and try again.'
+        : 'Could not reach the school server. Please check your internet connection and try again.',
       pingMs,
     };
   } finally {
@@ -408,4 +397,5 @@ export default {
   getDefaultBaseUrl,
   SERVER_URL_STORAGE_KEY,
   DEFAULT_SERVER_URL,
+  PRODUCTION_SERVER_URL,
 };

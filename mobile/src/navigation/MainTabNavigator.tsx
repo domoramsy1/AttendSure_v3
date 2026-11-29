@@ -62,6 +62,8 @@ import SchedulesScreen from '../screens/SchedulesScreen';
 import UsersScreen from '../screens/UsersScreen';
 import SardoSafetyScreen from '../screens/SardoSafetyScreen';
 import UserManualScreen from '../screens/UserManualScreen';
+import MyAttendanceHistoryScreen from '../screens/MyAttendanceHistoryScreen';
+import StudentAttendanceHistoryScreen from '../screens/StudentAttendanceHistoryScreen';
 import DTRReportView, { DTRReportData } from '../components/reports/DTRReportView';
 import OnboardingGuideModal from '../components/help/OnboardingGuideModal';
 import { resolveUserProfileKey } from '../components/help/manualContent';
@@ -82,6 +84,8 @@ export type TabType =
   | 'settings'
   | 'sardo_safety'
   | 'help'
+  | 'my_attendance_history'
+  | 'student_attendance_history'
   | 'dtr';
 
 export const MainTabNavigator: React.FC = () => {
@@ -528,6 +532,8 @@ export const MainTabNavigator: React.FC = () => {
     'sardo_safety',
     'calendar',
     'dtr',
+    'my_attendance_history',
+    'student_attendance_history',
     'reports',
     'help',
   ];
@@ -600,6 +606,18 @@ export const MainTabNavigator: React.FC = () => {
           <View style={styles.subScreenFill}>
             {renderSubHeader('User Manual & Help', 'Everyday step-by-step guides & quick fixes', 'menu')}
             <UserManualScreen onStartTour={() => setIsTourOpen(true)} />
+          </View>
+        )}
+        {activeTab === 'my_attendance_history' && (
+          <View style={styles.subScreenFill}>
+            {renderSubHeader('My Attendance History', 'Complete personal attendance from start to today', 'menu')}
+            <MyAttendanceHistoryScreen />
+          </View>
+        )}
+        {activeTab === 'student_attendance_history' && canViewTab(user, 'student_attendance_history') && (
+          <View style={styles.subScreenFill}>
+            {renderSubHeader('Student Attendance History', 'Class-list & individual student attendance logs', 'menu')}
+            <StudentAttendanceHistoryScreen />
           </View>
         )}
         {activeTab === 'dtr' && (

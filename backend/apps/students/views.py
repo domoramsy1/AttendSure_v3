@@ -90,10 +90,14 @@ class StudentViewSet(AuditedModelViewSet):
 
     def get_queryset(self):
         sec_id = self.request.query_params.get("section_id") or self.request.query_params.get("section")
+        gl_id = self.request.query_params.get("grade_level_id") or self.request.query_params.get("grade_level")
+        sy_id = self.request.query_params.get("school_year_id") or self.request.query_params.get("school_year")
         return get_students_for_user(
             user=self.request.user,
             search=self.request.query_params.get("search", "").strip(),
             section_id=int(sec_id) if (sec_id and str(sec_id).isdigit()) else None,
+            grade_level_id=int(gl_id) if (gl_id and str(gl_id).isdigit()) else None,
+            school_year_id=int(sy_id) if (sy_id and str(sy_id).isdigit()) else None,
         )
 
     @action(detail=False, methods=["get"], url_path="metrics")

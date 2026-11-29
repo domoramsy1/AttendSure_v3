@@ -15,7 +15,10 @@
         "NSCameraUsageDescription": "AttendSure uses the camera to scan official student QR ID cards and capture profile or excuse letter photos.",
         "NSPhotoLibraryUsageDescription": "AttendSure accesses your photo library so you can choose a profile photo, school seal, or supporting proof image.",
         "NSFaceIDUsageDescription": "AttendSure uses your phone's built-in biometric sensor to verify your identity for daily campus check-in.",
-        "UIBackgroundModes": ["location", "fetch"]
+        "UIBackgroundModes": [
+          "location",
+          "fetch"
+        ]
       }
     },
     "android": {
@@ -25,17 +28,19 @@
       },
       "package": "com.attendsure.mobile",
       "permissions": [
-        "ACCESS_COARSE_LOCATION",
-        "ACCESS_FINE_LOCATION",
-        "ACCESS_BACKGROUND_LOCATION",
-        "FOREGROUND_SERVICE",
-        "FOREGROUND_SERVICE_LOCATION",
-        "WAKE_LOCK",
-        "RECEIVE_BOOT_COMPLETED",
-        "CAMERA",
-        "VIBRATE",
-        "USE_BIOMETRIC",
-        "USE_FINGERPRINT"
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_BACKGROUND_LOCATION",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_LOCATION",
+        "android.permission.WAKE_LOCK",
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+        "android.permission.CAMERA",
+        "android.permission.VIBRATE",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS"
       ]
     },
     "web": {
@@ -66,14 +71,19 @@
         {
           "backgroundColor": "#ffffff",
           "image": "./assets/splash.png",
-          "imageWidth": 180,
+          "imageWidth": 220,
           "resizeMode": "contain",
           "dark": {
-            "backgroundColor": "#0b1120",
+            "backgroundColor": "#ffffff",
             "image": "./assets/splash.png"
           }
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "65172a2a-3bc4-4676-a9a2-31b7b7bd7c28"
+      }
+    }
   }
 }

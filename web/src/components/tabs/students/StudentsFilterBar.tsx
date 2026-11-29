@@ -1,8 +1,9 @@
 // AttendSure Web - Students Filter & Action Bar
 // File: D:\AttendSure_V3\web\src\components\tabs\students\StudentsFilterBar.tsx
 
-import React from 'react';
+import React, { useMemo } from 'react';
 import { useTheme } from '../../../context/ThemeContext';
+import { groupSectionsByGrade } from '../../../utils/academicSort';
 import { Download, Loader2, Plus, Printer, Search, Upload } from 'lucide-react';
 import type { SectionItem } from './types';
 
@@ -42,6 +43,7 @@ export const StudentsFilterBar: React.FC<StudentsFilterBarProps> = ({
   onOpenCreate,
 }) => {
   const { tokens, brand, ui } = useTheme();
+  const groupedSections = useMemo(() => groupSectionsByGrade(sections), [sections]);
 
   return (
     <div
@@ -62,12 +64,15 @@ export const StudentsFilterBar: React.FC<StudentsFilterBarProps> = ({
           onChange={(e) => onSectionFilterChange(e.target.value)}
           style={{ ...ui.input, width: 'auto', minWidth: 220, fontWeight: 700, cursor: 'pointer' }}
         >
-          <option value="ALL">All Class Sections</option>
-          {sections.map((sec) => (
-            <option key={sec.id} value={sec.id}>
-              {sec.grade_level_name ? `${sec.grade_level_name} - ` : ''}
-              {sec.name}
-            </option>
+          <option value="ALL">All Class Sections (Grouped by Grade)</option>
+          {groupedSections.map((grp) => (
+            <optgroup key={`${grp.level_number}-${grp.grade_level_name}`} label={grp.grade_level_name}>
+              {grp.sections.map((sec) => (
+                <option key={sec.id} value={sec.id}>
+                  {sec.name}
+                </option>
+              ))}
+            </optgroup>
           ))}
         </select>
 

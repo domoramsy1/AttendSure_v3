@@ -91,6 +91,15 @@ class ClassAttendance(models.Model):
         related_name="recorded_class_scans",
     )
     client_scan_uuid = models.UUIDField(unique=True, null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    @property
+    def client_event_id(self):
+        return self.client_scan_uuid
+
+    @client_event_id.setter
+    def client_event_id(self, value):
+        self.client_scan_uuid = value
 
     class Meta:
         db_table = "class_attendance"

@@ -72,6 +72,18 @@ HOLIDAY_TYPE_CHOICES = [
     ("EVENT", "School Event"),
 ]
 
+CURRICULUM_TYPE_CHOICES = [
+    ("JHS", "Junior High School"),
+    ("SHS_STRENGTHENED", "Strengthened SHS (SY 2026-2027+)"),
+    ("SHS_LEGACY", "Legacy K-12 SHS"),
+]
+
+TERM_SEMESTER_CHOICES = [
+    ("FULL_YEAR", "Full Year"),
+    ("FIRST_SEM", "1st Semester"),
+    ("SECOND_SEM", "2nd Semester"),
+]
+
 
 class SchoolYear(models.Model):
     id = models.BigAutoField(primary_key=True)
@@ -275,6 +287,14 @@ class Section(models.Model):
     )
     room_name = models.CharField(max_length=100, blank=True, default="")
     track_strand = models.CharField(max_length=150, blank=True, default="")
+    curriculum_type = models.CharField(
+        max_length=24, choices=CURRICULUM_TYPE_CHOICES, blank=True, default=""
+    )
+    shs_track = models.CharField(max_length=80, blank=True, default="")
+    shs_strand_or_cluster = models.CharField(max_length=120, blank=True, default="")
+    term_semester = models.CharField(
+        max_length=20, choices=TERM_SEMESTER_CHOICES, default="FULL_YEAR"
+    )
     capacity = models.PositiveIntegerField(default=45)
     is_active = models.BooleanField(default=True, db_index=True)
 
@@ -313,6 +333,9 @@ class ClassPeriod(models.Model):
     )
     day_of_week = models.CharField(
         max_length=16, choices=DAY_OF_WEEK_CHOICES, default="ALL_WEEKDAYS", db_index=True
+    )
+    term_semester = models.CharField(
+        max_length=20, choices=TERM_SEMESTER_CHOICES, default="FULL_YEAR", db_index=True
     )
     start_time = models.TimeField(db_index=True)
     end_time = models.TimeField()

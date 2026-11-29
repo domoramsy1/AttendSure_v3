@@ -322,7 +322,26 @@ def record_student_qr_scan(
         },
     )
 
-    if created:
+    upgraded_from_absent = False
+    if not created and record.status == "ABSENT":
+        record.recorded_by = recorder
+        record.scanned_at = now
+        record.scan_method = "QR"
+        record.status = arrival_status
+        if parsed_uuid:
+            record.client_scan_uuid = parsed_uuid
+        record.save(
+            update_fields=[
+                "recorded_by",
+                "scanned_at",
+                "scan_method",
+                "status",
+                "client_scan_uuid",
+            ]
+        )
+        upgraded_from_absent = True
+
+    if created or upgraded_from_absent:
         recompute_daily_attendance(
             enrollment_id=enrollment.id,
             attendance_date=today,
@@ -337,7 +356,7 @@ def record_student_qr_scan(
     return {
         "ok": True,
         "success": True,
-        "is_duplicate": not created,
+        "is_duplicate": not (created or upgraded_from_absent),
         "student_id": student.id,
         "enrollment_id": enrollment.id,
         "period_id": target_period.id,
@@ -355,8 +374,12 @@ def record_student_qr_scan(
 @transaction.atomic
 def sync_offline_qr_scans(*, user, raw_scans: list[dict]) -> dict:
     """
-    High-speed O(1) SQL batch processor for offline camera QR queues.
-    Pre-fetches all lookup dictionaries and inserts new rows with bulk_create(ignore_conflicts=True).
+    Duplicate-safe O(1) SQL batch processor for offline camera QR queues.
+    - Uses client_event_id (or legacy client_scan_uuid) as a unique idempotency key.
+    - Preserves original device scanned_at timestamps while recording server synced_at.
+    - Strictly validates QR signatures, timestamps, active enrollment, and teacher section scope.
+    - Returns clear per-item results ("synced", "already_synced", or "rejected") so clients
+      only remove confirmed items from their local offline queue.
     """
     teacher = resolve_teacher_for_user(user)
     leader = is_school_leader(user)
@@ -367,50 +390,128 @@ def sync_offline_qr_scans(*, user, raw_scans: list[dict]) -> dict:
             403,
         )
 
+    server_sync_time = timezone.now()
+    max_future_dt = server_sync_time + timedelta(minutes=30)
+    min_past_dt = server_sync_time - timedelta(days=365)
+
     allowed_section_ids = None if leader else get_teacher_section_ids(teacher)
 
-    parsed_entries = []
-    tokens = set()
-    lrns = set()
-    client_uuids = set()
+    batch = list(raw_scans[:500])
+    results: list[dict | None] = [None] * len(batch)
+    parsed_entries: list[dict] = []
+    tokens: set[str] = set()
+    lrns: set[str] = set()
+    client_uuids: set[uuid_lib.UUID] = set()
 
-    batch = raw_scans[:500]
-    for item in batch:
+    def _reject_item(
+        idx: int,
+        reason: str,
+        *,
+        event_id_str: str | None = None,
+        student_lrn: str | None = None,
+        student_name: str | None = None,
+    ) -> None:
+        results[idx] = {
+            "index": idx,
+            "client_event_id": event_id_str,
+            "client_scan_uuid": event_id_str,
+            "student_lrn": student_lrn,
+            "student_name": student_name,
+            "status": "rejected",
+            "reason": reason,
+        }
+
+    for idx, item in enumerate(batch):
         if not isinstance(item, dict):
+            _reject_item(idx, "Invalid scan entry format.")
             continue
+
+        raw_event_id = item.get("client_event_id")
+        if raw_event_id in (None, ""):
+            raw_event_id = item.get("client_scan_uuid")
+
+        scan_uuid = None
+        event_id_str = None
+        if raw_event_id not in (None, ""):
+            scan_uuid = _parse_uuid(raw_event_id)
+            if scan_uuid is None:
+                _reject_item(idx, "Invalid scan event ID format.", event_id_str=str(raw_event_id)[:64])
+                continue
+            event_id_str = str(scan_uuid)
+
+        raw_ts = item.get("scanned_at")
+        if raw_ts not in (None, ""):
+            scan_dt = parse_datetime(str(raw_ts).strip())
+            if scan_dt is None:
+                _reject_item(idx, "Invalid scan timestamp format.", event_id_str=event_id_str)
+                continue
+            if timezone.is_naive(scan_dt):
+                scan_dt = timezone.make_aware(scan_dt, timezone.get_current_timezone())
+            if scan_dt > max_future_dt:
+                _reject_item(idx, "Scan timestamp is too far in the future.", event_id_str=event_id_str)
+                continue
+            if scan_dt < min_past_dt:
+                _reject_item(idx, "Scan timestamp is too old to sync.", event_id_str=event_id_str)
+                continue
+        else:
+            scan_dt = server_sync_time
+
         qr_data = verify_student_qr(item.get("qr_token") or item.get("qr_text") or item.get("code") or "")
         if not qr_data:
+            _reject_item(idx, "Invalid or tampered student QR ID.", event_id_str=event_id_str)
             continue
-        scan_dt = parse_datetime(str(item.get("scanned_at") or "")) or timezone.now()
-        if timezone.is_naive(scan_dt):
-            scan_dt = timezone.make_aware(scan_dt, timezone.get_current_timezone())
-        scan_uuid = _parse_uuid(item.get("client_scan_uuid"))
+
+        raw_lrn = str(item.get("student_lrn") or "").strip()
+        if raw_lrn and raw_lrn.lower() != qr_data.lrn.lower():
+            _reject_item(
+                idx,
+                "Student LRN does not match the signed QR ID.",
+                event_id_str=event_id_str,
+                student_lrn=raw_lrn,
+            )
+            continue
+
+        raw_pid = item.get("schedule_id") if item.get("schedule_id") not in (None, "") else item.get("period_id")
+        pid = None
+        if raw_pid not in (None, ""):
+            raw_pid_str = str(raw_pid).strip()
+            if not raw_pid_str.isdigit():
+                _reject_item(
+                    idx,
+                    "Invalid class period ID.",
+                    event_id_str=event_id_str,
+                    student_lrn=qr_data.lrn,
+                )
+                continue
+            pid = int(raw_pid_str)
+
         if scan_uuid:
             client_uuids.add(scan_uuid)
-
-        raw_pid = item.get("schedule_id") or item.get("period_id")
-        pid = int(raw_pid) if (raw_pid and str(raw_pid).isdigit()) else None
-
         tokens.add(qr_data.qr_token)
         lrns.add(qr_data.lrn)
         parsed_entries.append(
             {
+                "idx": idx,
                 "qr": qr_data,
                 "period_id": pid,
                 "scanned_at": scan_dt,
                 "scan_date": timezone.localtime(scan_dt).date(),
                 "client_scan_uuid": scan_uuid,
+                "event_id_str": event_id_str,
             }
         )
 
-    rejected = len(batch) - len(parsed_entries)
     if not parsed_entries:
+        final_results = [r for r in results if r is not None]
         return {
             "ok": True,
             "success": True,
             "synced_count": 0,
+            "already_synced_count": 0,
             "duplicate_count": 0,
-            "rejected_count": rejected,
+            "rejected_count": len(final_results),
+            "synced_at": server_sync_time.isoformat(),
+            "results": final_results,
         }
 
     student_by_pair: dict[tuple[str, str], Student] = {
@@ -428,33 +529,44 @@ def sync_offline_qr_scans(*, user, raw_scans: list[dict]) -> dict:
         enrollment_by_student.setdefault(enr.student_id, enr)
 
     section_ids = {enr.section_id for enr in enrollment_by_student.values()}
+    requested_pids = {e["period_id"] for e in parsed_entries if e["period_id"] is not None}
 
     period_by_id: dict[int, ClassPeriod] = {}
     first_period_by_sec: dict[int, ClassPeriod] = {}
-    for cp in (
-        ClassPeriod.objects.filter(section_id__in=section_ids, is_active=True)
-        .order_by("section_id", "start_time", "id")
-    ):
+    period_qs = ClassPeriod.objects.filter(is_active=True)
+    if section_ids or requested_pids:
+        from django.db.models import Q as DbQ
+
+        period_qs = period_qs.filter(DbQ(section_id__in=section_ids) | DbQ(id__in=requested_pids))
+    else:
+        period_qs = ClassPeriod.objects.none()
+
+    for cp in period_qs.order_by("section_id", "start_time", "id"):
         period_by_id[cp.id] = cp
-        first_period_by_sec.setdefault(cp.section_id, cp)
+        if cp.section_id in section_ids:
+            first_period_by_sec.setdefault(cp.section_id, cp)
 
     enr_ids = [enr.id for enr in enrollment_by_student.values()]
     scan_dates = {e["scan_date"] for e in parsed_entries}
 
-    existing_class_keys = set(
-        ClassAttendance.objects.filter(
+    existing_class_rows_map: dict[tuple[int, int, object], ClassAttendance] = {
+        (row.enrollment_id, row.class_period_id, row.attendance_date): row
+        for row in ClassAttendance.objects.filter(
             enrollment_id__in=enr_ids,
             attendance_date__in=scan_dates,
-        ).values_list("enrollment_id", "class_period_id", "attendance_date")
-    )
-    existing_uuids = (
-        set(
+        )
+    }
+    existing_class_map: dict[tuple[int, int, object], str] = {
+        key: row.status for key, row in existing_class_rows_map.items()
+    }
+    existing_uuid_status: dict[uuid_lib.UUID, str] = (
+        dict(
             ClassAttendance.objects.filter(client_scan_uuid__in=client_uuids).values_list(
-                "client_scan_uuid", flat=True
+                "client_scan_uuid", "status"
             )
         )
         if client_uuids
-        else set()
+        else {}
     )
 
     existing_daily_map: dict[tuple[int, object], DailyAttendance] = {
@@ -465,66 +577,166 @@ def sync_offline_qr_scans(*, user, raw_scans: list[dict]) -> dict:
         )
     }
 
-    parsed_entries.sort(key=lambda e: e["scanned_at"])
+    parsed_entries.sort(key=lambda e: (e["scanned_at"], e["idx"]))
 
     new_class_rows: list[ClassAttendance] = []
+    updated_class_rows: list[ClassAttendance] = []
     new_daily_rows: list[DailyAttendance] = []
     updated_daily_map: dict[tuple[int, object], DailyAttendance] = {}
-    seen_batch_class_keys = set(existing_class_keys)
+    seen_batch_class_keys = set(existing_class_map.keys())
     seen_batch_daily_keys = set(existing_daily_map.keys())
-    seen_batch_uuids = set(existing_uuids)
-    duplicates = 0
+    seen_batch_uuids = set(existing_uuid_status.keys())
+    already_synced_count = 0
+    synced_count = 0
 
     for entry in parsed_entries:
-        st = student_by_pair.get((entry["qr"].lrn.lower(), entry["qr"].qr_token))
+        idx = entry["idx"]
+        event_id_str = entry["event_id_str"]
+        qr_lrn = entry["qr"].lrn
+
+        st = student_by_pair.get((qr_lrn.lower(), entry["qr"].qr_token))
         if not st:
-            rejected += 1
+            _reject_item(
+                idx,
+                "Student record is inactive or could not be found.",
+                event_id_str=event_id_str,
+                student_lrn=qr_lrn,
+            )
             continue
 
         enr = enrollment_by_student.get(st.id)
         if not enr:
-            rejected += 1
+            _reject_item(
+                idx,
+                "Student does not have an active school enrollment.",
+                event_id_str=event_id_str,
+                student_lrn=st.lrn,
+                student_name=st.full_name,
+            )
             continue
 
         if allowed_section_ids is not None and enr.section_id not in allowed_section_ids:
-            rejected += 1
+            _reject_item(
+                idx,
+                "You are not assigned to this student's class list.",
+                event_id_str=event_id_str,
+                student_lrn=st.lrn,
+                student_name=st.full_name,
+            )
             continue
 
         pid = entry["period_id"]
-        period = (
-            period_by_id.get(pid)
-            if (pid and period_by_id.get(pid) and period_by_id[pid].section_id == enr.section_id)
-            else first_period_by_sec.get(enr.section_id)
-        )
-        if not period:
-            rejected += 1
-            continue
+        if pid is not None:
+            period = period_by_id.get(pid)
+            if not period or period.section_id != enr.section_id:
+                _reject_item(
+                    idx,
+                    "Student does not belong to the selected class period.",
+                    event_id_str=event_id_str,
+                    student_lrn=st.lrn,
+                    student_name=st.full_name,
+                )
+                continue
+        else:
+            period = first_period_by_sec.get(enr.section_id)
+            if not period:
+                _reject_item(
+                    idx,
+                    "No active class period is set up for this section.",
+                    event_id_str=event_id_str,
+                    student_lrn=st.lrn,
+                    student_name=st.full_name,
+                )
+                continue
 
         scan_uuid = entry["client_scan_uuid"]
         class_key = (enr.id, period.id, entry["scan_date"])
-        if class_key in seen_batch_class_keys or (scan_uuid and scan_uuid in seen_batch_uuids):
-            duplicates += 1
+
+        if scan_uuid and scan_uuid in seen_batch_uuids:
+            already_synced_count += 1
+            prior_status = existing_uuid_status.get(scan_uuid, "PRESENT")
+            results[idx] = {
+                "index": idx,
+                "client_event_id": event_id_str,
+                "client_scan_uuid": event_id_str,
+                "student_id": st.id,
+                "student_lrn": st.lrn,
+                "student_name": st.full_name,
+                "status": "already_synced",
+                "attendance_status": prior_status,
+                "scanned_at": entry["scanned_at"].isoformat(),
+                "reason": "Attendance scan was already synced earlier.",
+            }
+            continue
+
+        existing_row = existing_class_rows_map.get(class_key)
+        if class_key in seen_batch_class_keys and not (existing_row and existing_row.status == "ABSENT"):
+            already_synced_count += 1
+            prior_status = existing_class_map.get(class_key, "PRESENT")
+            results[idx] = {
+                "index": idx,
+                "client_event_id": event_id_str,
+                "client_scan_uuid": event_id_str,
+                "student_id": st.id,
+                "student_lrn": st.lrn,
+                "student_name": st.full_name,
+                "status": "already_synced",
+                "attendance_status": prior_status,
+                "scanned_at": entry["scanned_at"].isoformat(),
+                "reason": "Attendance scan was already synced earlier.",
+            }
             continue
 
         status_val = determine_arrival_status(period, entry["scanned_at"])
         recorder_id = teacher.id if teacher else period.teacher_id
         local_scan_time = timezone.localtime(entry["scanned_at"]).time()
 
-        new_class_rows.append(
-            ClassAttendance(
-                enrollment_id=enr.id,
-                class_period_id=period.id,
-                attendance_date=entry["scan_date"],
-                scanned_at=entry["scanned_at"],
-                scan_method="QR",
-                status=status_val,
-                recorded_by_id=recorder_id,
-                client_scan_uuid=scan_uuid,
+        if existing_row and existing_row.status == "ABSENT":
+            # Upgrade an earlier ABSENT placeholder when a real offline QR scan arrives
+            existing_row.scanned_at = entry["scanned_at"]
+            existing_row.synced_at = server_sync_time
+            existing_row.scan_method = "QR"
+            existing_row.status = status_val
+            existing_row.recorded_by_id = recorder_id
+            if scan_uuid:
+                existing_row.client_scan_uuid = scan_uuid
+            updated_class_rows.append(existing_row)
+            existing_class_rows_map.pop(class_key, None)
+        else:
+            new_class_rows.append(
+                ClassAttendance(
+                    enrollment_id=enr.id,
+                    class_period_id=period.id,
+                    attendance_date=entry["scan_date"],
+                    scanned_at=entry["scanned_at"],
+                    synced_at=server_sync_time,
+                    scan_method="QR",
+                    status=status_val,
+                    recorded_by_id=recorder_id,
+                    client_scan_uuid=scan_uuid,
+                )
             )
-        )
+
+        synced_count += 1
         seen_batch_class_keys.add(class_key)
+        existing_class_map[class_key] = status_val
         if scan_uuid:
             seen_batch_uuids.add(scan_uuid)
+            existing_uuid_status[scan_uuid] = status_val
+
+        results[idx] = {
+            "index": idx,
+            "client_event_id": event_id_str,
+            "client_scan_uuid": event_id_str,
+            "student_id": st.id,
+            "student_lrn": st.lrn,
+            "student_name": st.full_name,
+            "status": "synced",
+            "attendance_status": status_val,
+            "scanned_at": entry["scanned_at"].isoformat(),
+            "synced_at": server_sync_time.isoformat(),
+            "reason": "",
+        }
 
         daily_key = (enr.id, entry["scan_date"])
         if daily_key not in seen_batch_daily_keys:
@@ -552,6 +764,11 @@ def sync_offline_qr_scans(*, user, raw_scans: list[dict]) -> dict:
 
     if new_class_rows:
         ClassAttendance.objects.bulk_create(new_class_rows, ignore_conflicts=True)
+    if updated_class_rows:
+        ClassAttendance.objects.bulk_update(
+            updated_class_rows,
+            ["scanned_at", "synced_at", "scan_method", "status", "recorded_by_id", "client_scan_uuid"],
+        )
     if new_daily_rows:
         DailyAttendance.objects.bulk_create(new_daily_rows, ignore_conflicts=True)
     if updated_daily_map:
@@ -568,12 +785,18 @@ def sync_offline_qr_scans(*, user, raw_scans: list[dict]) -> dict:
     cache_keys.extend(f"dashboard:teacher:{uid}" for uid in adviser_user_ids)
     cache.delete_many(cache_keys)
 
+    final_results = [r for r in results if r is not None]
+    rejected_count = sum(1 for r in final_results if r["status"] == "rejected")
+
     return {
         "ok": True,
         "success": True,
-        "synced_count": len(new_class_rows),
-        "duplicate_count": duplicates,
-        "rejected_count": rejected,
+        "synced_count": synced_count,
+        "already_synced_count": already_synced_count,
+        "duplicate_count": already_synced_count,
+        "rejected_count": rejected_count,
+        "synced_at": server_sync_time.isoformat(),
+        "results": final_results,
     }
 
 

@@ -14,3 +14,6 @@ export * from './LoafingMonitorPanel';
 export * from './UsersTab';
 export * from './SettingsTab';
 export * from './MyAssignedClassesTab';
+export * from './StudentAcademicRecordPage';
+export * from './MyAttendanceHistoryPage';
+export * from './StudentAttendanceHistoryPage';

@@ -10,24 +10,65 @@
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { DeviceEventEmitter } from 'react-native';
 import { apiClient, getValidAccessToken, isJwtString } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
 import { cleanUrl, getServerBaseUrl, SERVER_URL_STORAGE_KEY } from './configService';
 import type { CampusPingSource, PhoneAppStateType, PhoneNetworkType } from '../types';
 
+export const OFFLINE_QUEUE_CHANGED_EVENT = 'attendsure:offline-queue-changed';
 const UNIFIED_GPS_QUEUE_KEY = 'attendsure_unified_gps_queue_v3';
 const LEGACY_BG_GPS_QUEUE_KEY = 'attendsure_bg_gps_queue_v2';
 const OFFLINE_QUEUE_KEY = 'attendsure_offline_queue';
 const OFFLINE_QR_SCANS_KEY = 'attendsure_offline_qr_scans';
+const OFFLINE_CLASS_LISTS_KEY = 'attendsure_cached_class_lists_v1';
 
 const MAX_RETRY_ATTEMPTS = 8;
 const MAX_QR_PERMANENT_RETRIES = 3;
-const MAX_QUEUED_GPS_PINGS = 120;
+const MAX_QUEUED_GPS_PINGS = 24;
+const MAX_GPS_PINGS_PER_FLUSH = 8;
+const GPS_RATE_LIMIT_BACKOFF_MS = 60000;
 const MAX_HEARTBEAT_AGE_MS = 24 * 60 * 60 * 1000;
 
 let isSyncing = false;
+let isSyncingQr = false;
 let isFlushingPings = false;
+let gpsPingBackoffUntil = 0;
 let legacyMigrated = false;
+
+function emitQueueChanged(): void {
+  try {
+    DeviceEventEmitter.emit(OFFLINE_QUEUE_CHANGED_EVENT);
+  } catch {}
+}
+
+export interface CachedMobileStudent {
+  student_id: number;
+  lrn: string;
+  full_name: string;
+  photo_url?: string | null;
+  qr_token?: string;
+  qr_payload?: string;
+}
+
+export interface CachedMobileClassPeriod {
+  schedule_id: number;
+  section_id?: number;
+  section_name: string;
+  subject_code: string;
+  subject_title: string;
+  time_display: string;
+  day_of_week?: string;
+  students?: CachedMobileStudent[];
+}
+
+export interface MobileLocalQrCheckResult {
+  ok: boolean;
+  reason?: string;
+  matchedStudent?: CachedMobileStudent | null;
+  matchedSectionName?: string;
+  inSelectedPeriod: boolean;
+}
 
 export interface QueuedCampusPingPayload {
   device_id?: string | null;
@@ -70,9 +111,14 @@ export interface StoredCampusPingRecord {
 }
 
 export interface QueuedQrScan {
+  client_event_id?: string;
   client_scan_uuid: string;
   qr_token: string;
   period_id: number;
+  student_lrn?: string;
+  student_name?: string;
+  section_name?: string;
+  scan_type?: 'CLASS_QR';
   scanned_at: string;
   retryCount?: number;
 }
@@ -227,10 +273,180 @@ async function readQrScansSafe(): Promise<QueuedQrScan[]> {
     const raw = await AsyncStorage.getItem(OFFLINE_QR_SCANS_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as QueuedQrScan[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is QueuedQrScan => Boolean(item && typeof item === 'object'))
+      .map((item) => {
+        const eventId = String(item.client_event_id || item.client_scan_uuid || '').trim();
+        return {
+          ...item,
+          client_event_id: eventId,
+          client_scan_uuid: eventId,
+          scan_type: 'CLASS_QR' as const,
+        };
+      })
+      .filter((item) => Boolean(item.client_scan_uuid && item.qr_token));
   } catch {
     return [];
   }
+}
+
+export async function getCachedMobileClassLists(): Promise<CachedMobileClassPeriod[]> {
+  try {
+    const raw = await AsyncStorage.getItem(OFFLINE_CLASS_LISTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as
+      | { periods?: CachedMobileClassPeriod[] }
+      | CachedMobileClassPeriod[];
+    const list = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.periods)
+        ? parsed.periods
+        : [];
+    return list.filter((p) => p && Number(p.schedule_id) > 0);
+  } catch {
+    return [];
+  }
+}
+
+export async function cacheMobileClassLists(periods: CachedMobileClassPeriod[]): Promise<void> {
+  try {
+    const cleaned = periods.filter((p) => p && Number(p.schedule_id) > 0);
+    await AsyncStorage.setItem(
+      OFFLINE_CLASS_LISTS_KEY,
+      JSON.stringify({
+        cached_at: new Date().toISOString(),
+        periods: cleaned,
+      })
+    );
+  } catch {}
+}
+
+export async function refreshMobileClassListCache(): Promise<CachedMobileClassPeriod[]> {
+  try {
+    const res = await apiClient.get(ENDPOINTS.ATTENDANCE_CLASSES, { timeout: 8000 });
+    const raw = Array.isArray(res.data) ? res.data : res.data?.results || [];
+    const mapped: CachedMobileClassPeriod[] = raw
+      .filter((item: any) => item && item.subject_code !== 'ADV' && Number(item.schedule_id || item.id) > 0)
+      .map((item: any) => ({
+        schedule_id: Number(item.schedule_id || item.id),
+        section_id: Number(item.section_id || 0),
+        section_name: String(item.section_name || item.name || 'Section'),
+        subject_code: String(item.subject_code || 'CLASS'),
+        subject_title: String(item.subject_title || item.subject_name || 'Class'),
+        time_display: String(item.time_display || ''),
+        day_of_week: String(item.day_of_week || 'ALL_WEEKDAYS'),
+        students: Array.isArray(item.students)
+          ? item.students.map((st: any) => ({
+              student_id: Number(st.student_id || st.id || 0),
+              lrn: String(st.lrn || ''),
+              full_name: String(st.full_name || st.name || 'Student'),
+              photo_url: st.photo_url ?? null,
+              qr_token: st.qr_token ? String(st.qr_token) : undefined,
+              qr_payload: st.qr_payload ? String(st.qr_payload) : undefined,
+            }))
+          : [],
+      }));
+    if (mapped.length > 0) {
+      await cacheMobileClassLists(mapped);
+    }
+    return mapped;
+  } catch {
+    return getCachedMobileClassLists();
+  }
+}
+
+export async function verifyMobileQrLocallyOffline(
+  rawQr: string,
+  selectedPeriodId: number | null,
+  cachedPeriodsInput?: CachedMobileClassPeriod[]
+): Promise<MobileLocalQrCheckResult> {
+  const clean = String(rawQr || '').trim();
+  if (!clean.startsWith('ATTENDSURE:')) {
+    return {
+      ok: false,
+      reason: 'This is not an official AttendSure student QR ID.',
+      inSelectedPeriod: false,
+    };
+  }
+
+  const body = clean.slice('ATTENDSURE:'.length);
+  const pipeIdx = body.indexOf('|');
+  const colonIdx = body.lastIndexOf(':');
+  if (pipeIdx <= 0 || colonIdx <= pipeIdx + 1 || colonIdx >= body.length - 4) {
+    return {
+      ok: false,
+      reason: 'This student QR ID appears damaged or incomplete.',
+      inSelectedPeriod: false,
+    };
+  }
+
+  const extractedLrn = body.slice(0, pipeIdx).trim();
+  const cachedPeriods = cachedPeriodsInput ?? (await getCachedMobileClassLists());
+  if (cachedPeriods.length === 0) {
+    return {
+      ok: true,
+      matchedStudent: extractedLrn
+        ? { student_id: 0, lrn: extractedLrn, full_name: `Student (LRN ${extractedLrn})` }
+        : null,
+      inSelectedPeriod: true,
+    };
+  }
+
+  const matchInPeriod = (period: CachedMobileClassPeriod): CachedMobileStudent | null => {
+    const list = Array.isArray(period.students) ? period.students : [];
+    return (
+      list.find(
+        (st) =>
+          (st.qr_payload && st.qr_payload === clean) ||
+          (st.lrn && st.qr_token && body.startsWith(`${st.lrn}|${st.qr_token}:`))
+      ) || null
+    );
+  };
+
+  if (selectedPeriodId && selectedPeriodId > 0) {
+    const selected = cachedPeriods.find((p) => Number(p.schedule_id) === selectedPeriodId);
+    if (selected) {
+      const matched = matchInPeriod(selected);
+      if (matched) {
+        return {
+          ok: true,
+          matchedStudent: matched,
+          matchedSectionName: selected.section_name,
+          inSelectedPeriod: true,
+        };
+      }
+    }
+  }
+
+  for (const period of cachedPeriods) {
+    const matched = matchInPeriod(period);
+    if (matched) {
+      if (selectedPeriodId && selectedPeriodId > 0) {
+        return {
+          ok: false,
+          matchedStudent: matched,
+          matchedSectionName: period.section_name,
+          inSelectedPeriod: false,
+          reason: `${matched.full_name} belongs to ${period.section_name}, not the selected class period.`,
+        };
+      }
+      return {
+        ok: true,
+        matchedStudent: matched,
+        matchedSectionName: period.section_name,
+        inSelectedPeriod: true,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    matchedStudent: extractedLrn
+      ? { student_id: 0, lrn: extractedLrn, full_name: `Student (LRN ${extractedLrn})` }
+      : null,
+    inSelectedPeriod: true,
+  };
 }
 
 async function readRawUnifiedPings(): Promise<StoredCampusPingRecord[]> {
@@ -337,58 +553,218 @@ export async function getUnsyncedCount(): Promise<number> {
   return items.length + qrScans.length + gpsPings.length;
 }
 
-export async function enqueueOfflineQrScan(scan: QueuedQrScan): Promise<number> {
+function getLocalScanDayStamp(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export async function enqueueOfflineQrScanDetailed(
+  scan: QueuedQrScan
+): Promise<{ count: number; alreadyQueued: boolean; entry: QueuedQrScan }> {
   try {
     const current = await readQrScansSafe();
-    if (!current.some((s) => s.client_scan_uuid === scan.client_scan_uuid)) {
-      current.push({ ...scan, retryCount: scan.retryCount ?? 0 });
-      await AsyncStorage.setItem(OFFLINE_QR_SCANS_KEY, JSON.stringify(current));
+    const eventId = String(scan.client_event_id || scan.client_scan_uuid).trim();
+    const scanDay = getLocalScanDayStamp(scan.scanned_at);
+
+    const duplicate = current.find(
+      (s) =>
+        s.client_scan_uuid === eventId ||
+        s.client_event_id === eventId ||
+        (s.qr_token === scan.qr_token &&
+          s.period_id === scan.period_id &&
+          getLocalScanDayStamp(s.scanned_at) === scanDay)
+    );
+    if (duplicate) {
+      return { count: current.length, alreadyQueued: true, entry: duplicate };
     }
-    return current.length;
+
+    const normalizedEntry: QueuedQrScan = {
+      ...scan,
+      client_event_id: eventId,
+      client_scan_uuid: eventId,
+      scan_type: 'CLASS_QR',
+      retryCount: scan.retryCount ?? 0,
+    };
+    current.push(normalizedEntry);
+    await AsyncStorage.setItem(OFFLINE_QR_SCANS_KEY, JSON.stringify(current));
+    emitQueueChanged();
+    return { count: current.length, alreadyQueued: false, entry: normalizedEntry };
   } catch {
-    return 0;
+    return { count: 0, alreadyQueued: false, entry: scan };
   }
 }
 
-export async function syncOfflineQrScans(): Promise<{ synced: number; remaining: number }> {
-  const scans = await readQrScansSafe();
-  if (scans.length === 0) {
-    return { synced: 0, remaining: 0 };
+export async function enqueueOfflineQrScan(scan: QueuedQrScan): Promise<number> {
+  const result = await enqueueOfflineQrScanDetailed(scan);
+  return result.count;
+}
+
+interface ServerOfflineItemResult {
+  client_event_id?: string | null;
+  client_scan_uuid?: string | null;
+  status?: 'synced' | 'already_synced' | 'rejected';
+  reason?: string;
+}
+
+interface ServerOfflineSyncPayload {
+  synced_count?: number;
+  already_synced_count?: number;
+  duplicate_count?: number;
+  rejected_count?: number;
+  results?: ServerOfflineItemResult[];
+}
+
+export async function syncOfflineQrScans(): Promise<{
+  synced: number;
+  alreadySynced: number;
+  rejected: number;
+  remaining: number;
+  errorMessage?: string;
+}> {
+  if (isSyncingQr) {
+    const current = await readQrScansSafe();
+    return { synced: 0, alreadySynced: 0, rejected: 0, remaining: current.length };
   }
 
-  const apiScans = scans.map(({ client_scan_uuid, qr_token, period_id, scanned_at }) => ({
-    client_scan_uuid,
-    qr_token,
-    period_id,
-    scanned_at,
-  }));
+  const scans = await readQrScansSafe();
+  if (scans.length === 0) {
+    return { synced: 0, alreadySynced: 0, rejected: 0, remaining: 0 };
+  }
+
+  isSyncingQr = true;
+  const batch = scans.slice(0, 500);
+  const apiScans = batch.map((s) => {
+    const eventId = s.client_event_id || s.client_scan_uuid;
+    return {
+      client_event_id: eventId,
+      client_scan_uuid: eventId,
+      qr_token: s.qr_token,
+      period_id: s.period_id,
+      student_lrn: s.student_lrn,
+      scan_type: s.scan_type || 'CLASS_QR',
+      scanned_at: s.scanned_at,
+    };
+  });
 
   try {
-    await apiClient.post(
+    const res = await apiClient.post<ServerOfflineSyncPayload>(
       ENDPOINTS.ATTENDANCE_OFFLINE_SYNC,
       { scans: apiScans },
-      { timeout: 10000 }
+      { timeout: 15000 }
     );
-    const snapshotIds = new Set(scans.map((s) => s.client_scan_uuid));
+    const data = res.data || {};
+    const itemResults = Array.isArray(data.results) ? data.results : [];
+
+    // Only clear items explicitly confirmed by the Django server as synced or already_synced
+    const confirmedIds = new Set<string>();
+    const rejectedIds = new Set<string>();
+    let firstRejectReason: string | undefined;
+
+    if (itemResults.length > 0) {
+      for (const item of itemResults) {
+        const id = String(item.client_event_id || item.client_scan_uuid || '').trim();
+        if (!id) continue;
+        if (item.status === 'synced' || item.status === 'already_synced') {
+          confirmedIds.add(id);
+        } else if (item.status === 'rejected') {
+          rejectedIds.add(id);
+          if (!firstRejectReason && item.reason) {
+            firstRejectReason = item.reason;
+          }
+        }
+      }
+    } else {
+      for (const s of batch) {
+        confirmedIds.add(s.client_event_id || s.client_scan_uuid);
+      }
+    }
+
     const latest = await readQrScansSafe();
-    const stillPending = latest.filter((s) => !snapshotIds.has(s.client_scan_uuid));
+    const stillPending: QueuedQrScan[] = [];
+    for (const item of latest) {
+      const id = item.client_event_id || item.client_scan_uuid;
+      if (confirmedIds.has(id)) {
+        continue;
+      }
+      if (rejectedIds.has(id)) {
+        const nextRetry = (item.retryCount || 0) + 1;
+        if (nextRetry < MAX_QR_PERMANENT_RETRIES) {
+          stillPending.push({ ...item, retryCount: nextRetry });
+        }
+        continue;
+      }
+      stillPending.push(item);
+    }
+
     await AsyncStorage.setItem(OFFLINE_QR_SCANS_KEY, JSON.stringify(stillPending));
-    return { synced: scans.length, remaining: stillPending.length };
+    emitQueueChanged();
+
+    const syncedCount = Number(data.synced_count ?? 0);
+    const alreadySyncedCount = Number(data.already_synced_count ?? data.duplicate_count ?? 0);
+    const rejectedCount = Number(data.rejected_count ?? rejectedIds.size);
+
+    if (syncedCount > 0 || alreadySyncedCount > 0) {
+      DeviceEventEmitter.emit('attendsure:attendance-updated', {
+        syncedCount: syncedCount + alreadySyncedCount,
+      });
+    }
+
+    return {
+      synced: syncedCount + alreadySyncedCount,
+      alreadySynced: alreadySyncedCount,
+      rejected: rejectedCount,
+      remaining: stillPending.length,
+      errorMessage:
+        syncedCount === 0 && alreadySyncedCount === 0 && firstRejectReason
+          ? firstRejectReason
+          : undefined,
+    };
   } catch (err: unknown) {
     const status = (err as { response?: { status?: number } })?.response?.status;
 
     if (status === 401) {
-      return { synced: 0, remaining: scans.length };
+      return {
+        synced: 0,
+        alreadySynced: 0,
+        rejected: 0,
+        remaining: scans.length,
+        errorMessage: 'Session needs refresh before syncing. Retrying shortly.',
+      };
+    }
+
+    if (status === 429) {
+      return {
+        synced: 0,
+        alreadySynced: 0,
+        rejected: 0,
+        remaining: scans.length,
+        errorMessage: 'The school server is busy right now. Your saved scans will retry automatically in a few seconds.',
+      };
+    }
+
+    if (status === 503 || (status && status >= 500)) {
+      return {
+        synced: 0,
+        alreadySynced: 0,
+        rejected: 0,
+        remaining: scans.length,
+        errorMessage: 'The school server is momentarily busy. Your saved scans are safe and will retry automatically.',
+      };
     }
 
     if (status === 400 || status === 403) {
-      const snapshotIds = new Set(scans.map((s) => s.client_scan_uuid));
+      const snapshotIds = new Set(batch.map((s) => s.client_event_id || s.client_scan_uuid));
       const latest = await readQrScansSafe();
       const nextQueue: QueuedQrScan[] = [];
       let droppedCount = 0;
 
       for (const item of latest) {
-        if (!snapshotIds.has(item.client_scan_uuid)) {
+        const id = item.client_event_id || item.client_scan_uuid;
+        if (!snapshotIds.has(id)) {
           nextQueue.push(item);
           continue;
         }
@@ -407,10 +783,28 @@ export async function syncOfflineQrScans(): Promise<{ synced: number; remaining:
       }
 
       await AsyncStorage.setItem(OFFLINE_QR_SCANS_KEY, JSON.stringify(nextQueue));
-      return { synced: 0, remaining: nextQueue.length };
+      emitQueueChanged();
+      return {
+        synced: 0,
+        alreadySynced: 0,
+        rejected: droppedCount,
+        remaining: nextQueue.length,
+        errorMessage:
+          status === 403
+            ? 'Your account does not have permission to sync scans for that class list.'
+            : 'Saved scans could not be accepted by the server.',
+      };
     }
 
-    return { synced: 0, remaining: scans.length };
+    return {
+      synced: 0,
+      alreadySynced: 0,
+      rejected: 0,
+      remaining: scans.length,
+      errorMessage: 'Your phone is still offline or reconnecting. Saved scans will upload automatically.',
+    };
+  } finally {
+    isSyncingQr = false;
   }
 }
 
@@ -447,7 +841,7 @@ async function resolveBackgroundServerBase(): Promise<string | null> {
   return null;
 }
 
-type PingPostOutcome = 'OK' | 'DROP' | 'AUTH_EXPIRED' | 'RETRY';
+type PingPostOutcome = 'OK' | 'DROP' | 'AUTH_EXPIRED' | 'RATE_LIMITED' | 'RETRY';
 
 async function postQueuedPingFetch(
   apiBaseUrl: string,
@@ -475,6 +869,7 @@ async function postQueuedPingFetch(
 
     if (response.ok) return 'OK';
     if (response.status === 401) return 'AUTH_EXPIRED';
+    if (response.status === 429) return 'RATE_LIMITED';
     if (
       response.status === 400 ||
       response.status === 403 ||
@@ -492,15 +887,16 @@ async function postQueuedPingFetch(
 }
 
 /**
- * Flushes all queued offline campus GPS pings chronologically while preserving
+ * Flushes queued offline campus GPS pings chronologically while preserving
  * `ping_source: 'OFFLINE_QUEUE'`, original `recorded_at`, `gps_timestamp_ms`,
- * and every phone health field. Safe to call from both foreground and background tasks.
+ * and every phone health field. Capped per pass with 429 backoff so GPS telemetry
+ * never floods the server or delays student QR attendance sync.
  */
 export async function flushUnifiedOfflineGpsPings(): Promise<{
   synced: number;
   remaining: number;
 }> {
-  if (isFlushingPings) {
+  if (isFlushingPings || Date.now() < gpsPingBackoffUntil) {
     const current = await readRawUnifiedPings();
     return { synced: 0, remaining: current.length };
   }
@@ -526,10 +922,18 @@ export async function flushUnifiedOfflineGpsPings(): Promise<{
 
     let currentToken = initialToken;
     const processedTimestamps = new Set<number>();
+    const flushBatch = queue.slice(-MAX_GPS_PINGS_PER_FLUSH);
 
-    for (let i = 0; i < queue.length; i += 1) {
+    // Drop any older excess backlog beyond MAX_GPS_PINGS_PER_FLUSH so stale GPS pings never clog the phone
+    if (queue.length > MAX_GPS_PINGS_PER_FLUSH) {
+      for (const oldPing of queue.slice(0, queue.length - MAX_GPS_PINGS_PER_FLUSH)) {
+        processedTimestamps.add(oldPing.gps_timestamp_ms);
+      }
+    }
+
+    for (let i = 0; i < flushBatch.length; i += 1) {
       const ping: StoredCampusPingRecord = {
-        ...queue[i],
+        ...flushBatch[i],
         ping_source: 'OFFLINE_QUEUE',
       };
 
@@ -554,6 +958,11 @@ export async function flushUnifiedOfflineGpsPings(): Promise<{
         continue;
       }
 
+      if (outcome === 'RATE_LIMITED') {
+        gpsPingBackoffUntil = Date.now() + GPS_RATE_LIMIT_BACKOFF_MS;
+        break;
+      }
+
       // Stop on transient error or unrecoverable auth expiry; keep remaining items ordered
       break;
     }
@@ -561,6 +970,7 @@ export async function flushUnifiedOfflineGpsPings(): Promise<{
     const latest = await readRawUnifiedPings();
     const stillPending = latest.filter((item) => !processedTimestamps.has(item.gps_timestamp_ms));
     await writeUnifiedPings(stillPending);
+    emitQueueChanged();
 
     return { synced: syncedCount, remaining: stillPending.length };
   } catch {
@@ -598,7 +1008,13 @@ export async function queueOfflineAction(
   } catch {}
 }
 
-export async function syncOfflineQueue(): Promise<{ synced: number; remaining: number }> {
+export async function syncOfflineQueue(): Promise<{
+  synced: number;
+  alreadySynced?: number;
+  rejected?: number;
+  remaining: number;
+  errorMessage?: string;
+}> {
   if (isSyncing) {
     return { synced: 0, remaining: await getUnsyncedCount() };
   }
@@ -622,7 +1038,10 @@ export async function syncOfflineQueue(): Promise<{ synced: number; remaining: n
     if (queue.length === 0) {
       return {
         synced: totalSynced,
+        alreadySynced: qrResult.alreadySynced,
+        rejected: qrResult.rejected,
         remaining: qrResult.remaining + pingResult.remaining,
+        errorMessage: qrResult.errorMessage,
       };
     }
 
@@ -664,7 +1083,10 @@ export async function syncOfflineQueue(): Promise<{ synced: number; remaining: n
     await AsyncStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(nextQueue));
     return {
       synced: totalSynced,
+      alreadySynced: qrResult.alreadySynced,
+      rejected: qrResult.rejected,
       remaining: nextQueue.length + qrResult.remaining + pingResult.remaining,
+      errorMessage: qrResult.errorMessage,
     };
   } catch {
     return { synced: totalSynced, remaining: await getUnsyncedCount() };

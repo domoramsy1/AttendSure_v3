@@ -66,4 +66,12 @@ if (typeof window !== 'undefined') {
   const idle = (window as unknown as { requestIdleCallback?: (cb: () => void) => void }).requestIdleCallback;
   if (idle) idle(applyAppFavicon);
   else setTimeout(applyAppFavicon, 600);
+
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+        // Non-blocking fallback when service workers are unavailable
+      });
+    });
+  }
 }

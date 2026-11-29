@@ -4,6 +4,14 @@
 # D:\AttendSure_V3\backend\apps\reports\urls.py
 
 from django.urls import path
+from .history_views import (
+    FilterMetadataView,
+    MyAttendanceHistoryView,
+    StudentAcademicRecordDetailView,
+    StudentAcademicRecordListView,
+    StudentAttendanceHistoryListView,
+    StudentAttendanceTimelineView,
+)
 from .views import (
     DashboardOverviewView,
     DropoutRiskView,
@@ -23,6 +31,32 @@ from .views import (
 
 urlpatterns = [
     path("dashboard/", DashboardOverviewView.as_view(), name="dashboard"),
+    path("filter-metadata/", FilterMetadataView.as_view(), name="filter-metadata"),
+    path(
+        "student-academic-records/",
+        StudentAcademicRecordListView.as_view(),
+        name="student-academic-records",
+    ),
+    path(
+        "student-academic-records/<int:student_id>/",
+        StudentAcademicRecordDetailView.as_view(),
+        name="student-academic-record-detail",
+    ),
+    path(
+        "my-attendance-history/",
+        MyAttendanceHistoryView.as_view(),
+        name="my-attendance-history",
+    ),
+    path(
+        "student-attendance-history/",
+        StudentAttendanceHistoryListView.as_view(),
+        name="student-attendance-history",
+    ),
+    path(
+        "student-attendance-history/<int:student_id>/",
+        StudentAttendanceTimelineView.as_view(),
+        name="student-attendance-timeline",
+    ),
     path("sf1/", Sf1ReportView.as_view(), name="sf1"),
     path("sf1/<int:pk>/", Sf1ReportView.as_view(), name="sf1-detail"),
     path("sf1/print/", Sf1PrintView.as_view(), name="sf1-print"),

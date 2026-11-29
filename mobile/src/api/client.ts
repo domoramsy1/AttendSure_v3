@@ -170,24 +170,35 @@ export async function clearStoredAuthTokens(): Promise<void> {
   }
 }
 
-let inFlightRefreshPromise: Promise<string | null> | null = null;
+export interface TokenRefreshResult {
+  accessToken: string | null;
+  rejectedByServer: boolean;
+  offline: boolean;
+}
+
+let inFlightRefreshPromise: Promise<TokenRefreshResult> | null = null;
 
 /**
  * Exchanges the stored JWT refresh token for a fresh JWT access token.
- * Deduplicates concurrent callers so only one refresh request runs at a time.
+ * Distinguishes server rejection (HTTP 400/401/403) from offline/network errors
+ * so Airplane Mode or temporary signal drops never log the teacher out.
  */
-export async function refreshAccessToken(): Promise<string | null> {
+export async function refreshAccessTokenDetailed(): Promise<TokenRefreshResult> {
   if (inFlightRefreshPromise) {
     return inFlightRefreshPromise;
   }
 
-  inFlightRefreshPromise = (async () => {
+  inFlightRefreshPromise = (async (): Promise<TokenRefreshResult> => {
     const refreshToken = await readStoredRefreshToken();
-    if (!refreshToken) return null;
+    if (!refreshToken) {
+      return { accessToken: null, rejectedByServer: true, offline: false };
+    }
 
     try {
       const baseUrl = cleanUrl(await getServerBaseUrl());
-      if (!/^https?:\/\//i.test(baseUrl)) return null;
+      if (!/^https?:\/\//i.test(baseUrl)) {
+        return { accessToken: null, rejectedByServer: false, offline: true };
+      }
 
       const res = await axios.post<{ access?: string; refresh?: string }>(
         `${baseUrl}/api/v1/accounts/token/refresh/`,
@@ -203,12 +214,18 @@ export async function refreshAccessToken(): Promise<string | null> {
 
       const nextAccess = sanitizeToken(res.data?.access);
       const nextRefresh = sanitizeToken(res.data?.refresh) || refreshToken;
-      if (!nextAccess) return null;
+      if (!nextAccess) {
+        return { accessToken: null, rejectedByServer: true, offline: false };
+      }
 
       await saveAuthTokens(nextAccess, nextRefresh);
-      return nextAccess;
-    } catch {
-      return null;
+      return { accessToken: nextAccess, rejectedByServer: false, offline: false };
+    } catch (err: unknown) {
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      if (status === 400 || status === 401 || status === 403) {
+        return { accessToken: null, rejectedByServer: true, offline: false };
+      }
+      return { accessToken: null, rejectedByServer: false, offline: true };
     } finally {
       inFlightRefreshPromise = null;
     }
@@ -218,17 +235,32 @@ export async function refreshAccessToken(): Promise<string | null> {
 }
 
 /**
+ * Exchanges the stored JWT refresh token for a fresh JWT access token.
+ * Deduplicates concurrent callers so only one refresh request runs at a time.
+ */
+export async function refreshAccessToken(): Promise<string | null> {
+  const result = await refreshAccessTokenDetailed();
+  return result.accessToken;
+}
+
+/**
  * Returns a valid JWT access token, silently refreshing when expiring soon.
- * Shared by foreground API calls and background campus GPS tasks.
+ * Falls back to the stored token while offline so Airplane Mode never wipes the session.
  */
 export async function getValidAccessToken(forceRefresh = false): Promise<string | null> {
   const access = await readStoredAccessToken();
   if (!forceRefresh && access && isJwtString(access) && !isJwtExpiringSoon(access)) {
     return access;
   }
-  const refreshed = await refreshAccessToken();
-  if (refreshed) return refreshed;
-  return access;
+  const refreshed = await refreshAccessTokenDetailed();
+  if (refreshed.accessToken) return refreshed.accessToken;
+  if (access && isJwtString(access)) return access;
+  return null;
+}
+
+export async function hasStoredJwtSession(): Promise<boolean> {
+  const [access, refresh] = await Promise.all([readStoredAccessToken(), readStoredRefreshToken()]);
+  return isJwtString(access) || isJwtString(refresh);
 }
 
 function isSameServerOrigin(requestUrl: string, baseUrl: string): boolean {
@@ -325,12 +357,18 @@ apiClient.interceptors.response.use(
       if (!isAuthLifecyclePath(reqUrl)) {
         if (!originalRequest._authRefreshed) {
           originalRequest._authRefreshed = true;
-          const freshAccess = await refreshAccessToken();
-          if (freshAccess) {
+          const refreshOutcome = await refreshAccessTokenDetailed();
+          if (refreshOutcome.accessToken) {
             originalRequest.headers = originalRequest.headers || {};
-            originalRequest.headers.Authorization = `Bearer ${freshAccess}`;
+            originalRequest.headers.Authorization = `Bearer ${refreshOutcome.accessToken}`;
             return apiClient(originalRequest);
           }
+          // Only sign out if the server explicitly rejected the refresh token — never on offline/network drop
+          if (refreshOutcome.rejectedByServer) {
+            await clearStoredAuthTokens();
+            notifyAuthExpired();
+          }
+          return Promise.reject(error);
         }
 
         await clearStoredAuthTokens();

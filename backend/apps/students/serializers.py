@@ -29,7 +29,7 @@ class StudentSerializer(serializers.ModelSerializer):
     qr_payload = serializers.SerializerMethodField()
     section_id = serializers.IntegerField(required=False, allow_null=True, write_only=True)
     enrollment_status = serializers.ChoiceField(
-        choices=["ENROLLED", "TRANSFERRED_IN", "TRANSFERRED_OUT", "DROPPED"],
+        choices=["ENROLLED", "TRANSFERRED_IN", "TRANSFERRED_OUT", "DROPPED", "COMPLETED"],
         required=False,
         write_only=True,
     )
@@ -287,6 +287,7 @@ class EnrollmentSerializer(serializers.ModelSerializer):
             "enrolled_date",
             "enrollment_date",
             "status",
+            "promotion_status",
             "status_date",
             "remarks",
         ]

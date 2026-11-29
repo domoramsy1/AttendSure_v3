@@ -22,6 +22,9 @@ export type WebTabId =
   | 'advisory-monitor'
   | 'geofence'
   | 'students'
+  | 'academic-records'
+  | 'student-attendance-history'
+  | 'my-attendance-history'
   | 'gate-passes'
   | 'teachers'
   | 'dtr'
@@ -88,6 +91,9 @@ const TAB_ACCESS_BY_ROLE: Record<StaffRole, ReadonlyArray<WebTabId>> = {
     'advisory-monitor',
     'geofence',
     'students',
+    'academic-records',
+    'student-attendance-history',
+    'my-attendance-history',
     'gate-passes',
     'teachers',
     'dtr',
@@ -104,6 +110,9 @@ const TAB_ACCESS_BY_ROLE: Record<StaffRole, ReadonlyArray<WebTabId>> = {
     'advisory-monitor',
     'geofence',
     'students',
+    'academic-records',
+    'student-attendance-history',
+    'my-attendance-history',
     'gate-passes',
     'teachers',
     'dtr',
@@ -119,6 +128,9 @@ const TAB_ACCESS_BY_ROLE: Record<StaffRole, ReadonlyArray<WebTabId>> = {
     'advisory-monitor',
     'geofence',
     'students',
+    'academic-records',
+    'student-attendance-history',
+    'my-attendance-history',
     'gate-passes',
     'teachers',
     'dtr',
@@ -132,6 +144,9 @@ const TAB_ACCESS_BY_ROLE: Record<StaffRole, ReadonlyArray<WebTabId>> = {
     'advisory-monitor',
     'geofence',
     'students',
+    'academic-records',
+    'student-attendance-history',
+    'my-attendance-history',
     'gate-passes',
     'dtr',
     'reports',
@@ -143,6 +158,7 @@ const NON_TEACHING_TEACHER_TABS: ReadonlyArray<WebTabId> = [
   'geofence',
   'gate-passes',
   'dtr',
+  'my-attendance-history',
 ];
 
 export function getAllowedTabs(user?: PermissionUser | null): WebTabId[] {

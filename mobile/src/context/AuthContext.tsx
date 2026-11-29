@@ -14,8 +14,10 @@ import {
   apiClient,
   clearStoredAuthTokens,
   getValidAccessToken,
+  hasStoredJwtSession,
   isJwtString,
   onAuthExpired,
+  readStoredAccessToken,
   readStoredRefreshToken,
   saveAuthTokens,
 } from '../api/client';
@@ -163,7 +165,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const validAccess = await getValidAccessToken(false);
       if (!validAccess || !isJwtString(validAccess)) {
-        if (isMountedRef.current) {
+        const stillHasSession = await hasStoredJwtSession();
+        if (!stillHasSession && isMountedRef.current) {
           setUser(null);
           setToken(null);
         }
@@ -173,20 +176,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const res = await apiClient.get(ENDPOINTS.CURRENT_USER, { signal: controller.signal });
       if (isMountedRef.current && res.data && (res.data.id || res.data.username)) {
         const normalized = normalizeUserPayload(res.data);
-        const latestAccess = (await getValidAccessToken(false)) || validAccess;
-        setUser(normalized);
-        setToken(latestAccess);
-        await AsyncStorage.setItem(USER_CACHE_KEY, JSON.stringify(normalized));
+        const latestAccess = (await readStoredAccessToken()) || validAccess;
+        const serializedNext = JSON.stringify(normalized);
+        setUser((prev) => (prev && JSON.stringify(prev) === serializedNext ? prev : normalized));
+        setToken((prev) => (prev === latestAccess ? prev : latestAccess));
+        await AsyncStorage.setItem(USER_CACHE_KEY, serializedNext);
       }
     } catch (err: unknown) {
       const anyErr = err as { response?: { status?: number }; code?: string };
       if (anyErr?.code === 'ERR_CANCELED') return;
       const status = anyErr?.response?.status;
+      // Only clear the session on explicit server rejection (401/403).
+      // Network/offline errors keep the cached teacher session active for Airplane Mode.
       if (status === 401 || status === 403) {
-        await clearStoredAuthTokens();
-        if (isMountedRef.current) {
-          setUser(null);
-          setToken(null);
+        const stillHasSession = await hasStoredJwtSession();
+        if (!stillHasSession) {
+          await clearStoredAuthTokens();
+          if (isMountedRef.current) {
+            setUser(null);
+            setToken(null);
+          }
         }
       }
     } finally {
@@ -197,28 +206,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     const restoreSession = async () => {
       try {
-        const storedAccess = await getValidAccessToken(false);
-        const cachedUserStr = await AsyncStorage.getItem(USER_CACHE_KEY);
+        // Read locally first without waiting on network so Airplane Mode opens instantly
+        const [storedAccess, storedRefresh, cachedUserStr] = await Promise.all([
+          readStoredAccessToken(),
+          readStoredRefreshToken(),
+          AsyncStorage.getItem(USER_CACHE_KEY),
+        ]);
 
-        if (isMountedRef.current && storedAccess && isJwtString(storedAccess) && cachedUserStr) {
-          setToken(storedAccess);
-          setUser(normalizeUserPayload(JSON.parse(cachedUserStr)));
-          setLoading(false);
-          void refreshUser();
-          return;
+        const hasValidJwt = isJwtString(storedAccess) || isJwtString(storedRefresh);
+        const localToken = isJwtString(storedAccess)
+          ? storedAccess
+          : isJwtString(storedRefresh)
+            ? storedRefresh
+            : null;
+
+        if (isMountedRef.current && hasValidJwt && cachedUserStr) {
+          try {
+            const parsedUser = normalizeUserPayload(JSON.parse(cachedUserStr));
+            setToken(localToken);
+            setUser(parsedUser);
+            setLoading(false);
+            // Silently refresh JWT & user profile in background when internet is available
+            void refreshUser();
+            return;
+          } catch {
+            // Fall through to online refresh if cached user JSON was corrupted
+          }
         }
 
-        if (storedAccess && isJwtString(storedAccess)) {
+        if (hasValidJwt) {
           await refreshUser();
         } else if (storedAccess) {
           // Migrate legacy non-JWT sessions cleanly by prompting a fresh JWT sign-in
           await clearStoredAuthTokens();
         }
       } catch {
-        await clearStoredAuthTokens();
-        if (isMountedRef.current) {
-          setUser(null);
-          setToken(null);
+        // Never wipe a valid cached session solely because startup hit a transient error
+        const stillHasSession = await hasStoredJwtSession().catch(() => false);
+        if (!stillHasSession) {
+          await clearStoredAuthTokens();
+          if (isMountedRef.current) {
+            setUser(null);
+            setToken(null);
+          }
         }
       } finally {
         if (isMountedRef.current) {

@@ -64,6 +64,9 @@ const loadScanner = () => import('./components/scanner/ClassroomScanner');
 const loadMyClasses = () => import('./components/tabs/MyAssignedClassesTab');
 const loadAdvisory = () => import('./components/advisory/AdvisorySubjectMonitor');
 const loadStudents = () => import('./components/tabs/StudentsTab');
+const loadAcademicRecords = () => import('./components/tabs/StudentAcademicRecordPage');
+const loadStudentAttendanceHistory = () => import('./components/tabs/StudentAttendanceHistoryPage');
+const loadMyAttendanceHistory = () => import('./components/tabs/MyAttendanceHistoryPage');
 const loadTeachers = () => import('./components/tabs/TeachersTab');
 const loadUsers = () => import('./components/tabs/UsersTab');
 const loadGatePasses = () => import('./components/tabs/GatePassesTab');
@@ -81,6 +84,9 @@ const ClassroomScanner = lazy(loadScanner);
 const MyAssignedClassesTab = lazy(loadMyClasses);
 const AdvisorySubjectMonitor = lazy(loadAdvisory);
 const StudentsTab = lazy(loadStudents);
+const StudentAcademicRecordPage = lazy(loadAcademicRecords);
+const StudentAttendanceHistoryPage = lazy(loadStudentAttendanceHistory);
+const MyAttendanceHistoryPage = lazy(loadMyAttendanceHistory);
 const TeachersTab = lazy(loadTeachers);
 const UsersTab = lazy(loadUsers);
 const GatePassesTab = lazy(loadGatePasses);
@@ -135,6 +141,18 @@ const prefetchTabResources = (tab: NavItemKey): void => {
         void loadStudents();
         prefetchApiGet(API_ROUTES.students.metrics);
         prefetchApiGet(API_ROUTES.students.list, { page: 1, page_size: 25 });
+        break;
+      case 'academic-records':
+        void loadAcademicRecords();
+        prefetchApiGet(API_ROUTES.reports.filterMetadata, { include_historical: 1 });
+        break;
+      case 'student-attendance-history':
+        void loadStudentAttendanceHistory();
+        prefetchApiGet(API_ROUTES.reports.filterMetadata, { include_historical: 1 });
+        break;
+      case 'my-attendance-history':
+        void loadMyAttendanceHistory();
+        prefetchApiGet(API_ROUTES.reports.myAttendanceHistory, { range_preset: 'all_time', page: 1, page_size: 25 });
         break;
       case 'teachers':
         void loadTeachers();
@@ -236,6 +254,8 @@ const AppContent: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<NavItemKey>('dashboard');
   const [selectedReport, setSelectedReport] = useState<'sf1' | 'sf2' | 'sf4'>('sf1');
+  const [focusedAcademicStudentId, setFocusedAcademicStudentId] = useState<number | null>(null);
+  const [focusedHistoryStudentId, setFocusedHistoryStudentId] = useState<number | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isServerOnline, setIsServerOnline] = useState(true);
   const [isCheckingServer, setIsCheckingServer] = useState(false);
@@ -381,11 +401,18 @@ const AppContent: React.FC = () => {
 
   useEffect(() => {
     const onNavigate = (e: Event) => {
-      const detail = (e as CustomEvent<string | { tab: string; report?: string }>).detail;
+      const detail = (
+        e as CustomEvent<string | { tab: string; report?: string; studentId?: number }>
+      ).detail;
       if (!detail) return;
       if (typeof detail === 'string') {
         handleTabSelection(detail as NavItemKey);
       } else if (detail.tab) {
+        if (detail.tab === 'academic-records' && detail.studentId) {
+          setFocusedAcademicStudentId(detail.studentId);
+        } else if (detail.tab === 'student-attendance-history' && detail.studentId) {
+          setFocusedHistoryStudentId(detail.studentId);
+        }
         handleTabSelection(detail.tab as NavItemKey);
         if (detail.report) {
           handleSafeReportSelection(detail.report);
@@ -677,6 +704,12 @@ const AppContent: React.FC = () => {
         return 'Advisory Attendance & Cutting Matrix';
       case 'students':
         return 'Students';
+      case 'academic-records':
+        return 'Student Academic Records & Class Load Slip';
+      case 'student-attendance-history':
+        return 'Student Attendance History (Start to Present)';
+      case 'my-attendance-history':
+        return 'My Attendance History (Start to Present)';
       case 'teachers':
         return 'Teachers Directory';
       case 'users':
@@ -746,6 +779,22 @@ const AppContent: React.FC = () => {
         );
       case 'students':
         return <StudentsTab />;
+      case 'academic-records':
+        return (
+          <StudentAcademicRecordPage
+            initialStudentId={focusedAcademicStudentId}
+            onConsumeInitialStudent={() => setFocusedAcademicStudentId(null)}
+          />
+        );
+      case 'student-attendance-history':
+        return (
+          <StudentAttendanceHistoryPage
+            initialStudentId={focusedHistoryStudentId}
+            onConsumeInitialStudent={() => setFocusedHistoryStudentId(null)}
+          />
+        );
+      case 'my-attendance-history':
+        return <MyAttendanceHistoryPage />;
       case 'teachers':
         return <TeachersTab />;
       case 'users':
@@ -839,6 +888,7 @@ const AppContent: React.FC = () => {
           }}
         >
           <div
+            className="no-print"
             style={{
               height: '100%',
               borderRadius: 16,

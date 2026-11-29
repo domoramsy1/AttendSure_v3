@@ -16,6 +16,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useThemeMode } from '../../context/ThemeContext';
 import { SCANNER_OVERLAY_COLORS, type ThemePalette } from '../../constants/theme';
 import { getInitials } from '../../utils/helpers';
+import { SyncStatusBadge } from '../common/SyncStatusBadge';
 import {
   formatDayOfWeekLabel,
   periodRunsOnJsDay,
@@ -123,6 +124,8 @@ export const StudentQrScannerMode: React.FC<StudentQrScannerModeProps> = ({
           )}
         </ScrollView>
 
+        <SyncStatusBadge compact />
+
         {queuedQrCount > 0 && (
           <TouchableOpacity
             style={styles.offlineQueueBar}
@@ -131,7 +134,9 @@ export const StudentQrScannerMode: React.FC<StudentQrScannerModeProps> = ({
           >
             <Ionicons name="cloud-upload-outline" size={16} color={palette.warning} />
             <Text style={styles.offlineQueueText}>
-              {queuedQrCount} scan(s) saved safely on phone — tap to sync now
+              {syncingQr
+                ? `Syncing ${queuedQrCount} saved student scan(s)...`
+                : `${queuedQrCount} student scan(s) saved on this phone — tap to sync now`}
             </Text>
             {syncingQr && <ActivityIndicator size="small" color={palette.warning} />}
           </TouchableOpacity>

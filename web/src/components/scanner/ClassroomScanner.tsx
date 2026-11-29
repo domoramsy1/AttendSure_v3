@@ -7,7 +7,6 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import type { AxiosResponse } from 'axios';
 import jsQR from 'jsqr';
 import apiClient, { invalidateApiCache, peekApiCache } from '../../api/client';
 import { API_ROUTES, extractApiError } from '../../api/routes';
@@ -16,6 +15,15 @@ import { useAlert } from '../../context/AlertContext';
 import { isSafeImageUrl } from '../../theme/tokens';
 import { formatDayOfWeekLabel, periodRunsToday } from '../../utils/scheduleAlarms';
 import { formatTime12h } from '../../utils/timeFormat';
+import {
+  enqueueDesktopOfflineScan,
+  generateClientEventId,
+  loadCachedDesktopClassLists,
+  refreshDesktopClassListCache,
+  useDesktopSyncStatus,
+  verifyDesktopQrLocallyOffline,
+  type CachedDesktopClassPeriod,
+} from '../../utils/offlineSync';
 import { ProfileAvatar } from '../common/ProfileAvatar';
 import {
   Camera,
@@ -75,42 +83,14 @@ const formatScannerPeriodOptionLabel = (period: ClassPeriodOption, runsToday: bo
   return `${period.grade_level} - ${period.name} • ${period.subject_code || period.subject_title} (${scheduleTag})`;
 };
 
-interface OfflineScanEntry {
-  qr_token: string;
-  period_id: number | null;
-  scanned_at: string;
-  client_scan_uuid: string;
-}
-
 export interface ClassroomScannerProps {
   onClose?: () => void;
   isModal?: boolean;
 }
 
-const OFFLINE_QUEUE_KEY = 'attendsure_offline_qr_queue';
 const SCAN_CANVAS_WIDTH = 400;
 const SCAN_CANVAS_HEIGHT = 300;
 const SCAN_INTERVAL_MS = 66; // ~15 FPS continuous auto-scanner
-
-const generateScanUuid = (): string => {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-};
-
-const loadOfflineQueue = (): OfflineScanEntry[] => {
-  try {
-    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
-    return raw ? (JSON.parse(raw) as OfflineScanEntry[]) : [];
-  } catch {
-    return [];
-  }
-};
 
 const playFeedbackChime = (type: 'SUCCESS' | 'WARNING' | 'ERROR') => {
   try {
@@ -146,18 +126,28 @@ const sanitizeQrInput = (raw: string): string =>
 export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isModal = false }) => {
   const { tokens, brand, fonts, ui } = useTheme();
   const { showAlert } = useAlert();
+  const { isOnline, isSyncing: syncingOffline, pendingCount, syncNow } = useDesktopSyncStatus();
 
   const todayJsDay = useMemo(() => new Date().getDay(), []);
 
   const warmPeriods = useMemo(() => {
-    const cached = peekApiCache<ClassPeriodOption[]>(API_ROUTES.attendance.classes, { summary: 1 });
-    const valid = Array.isArray(cached) ? cached.filter((p) => p.id > 0) : [];
+    const localCached = loadCachedDesktopClassLists();
+    const apiCached = peekApiCache<ClassPeriodOption[]>(API_ROUTES.attendance.classes);
+    const summaryCached = peekApiCache<ClassPeriodOption[]>(API_ROUTES.attendance.classes, { summary: 1 });
+    const source: ClassPeriodOption[] =
+      localCached.length > 0
+        ? localCached
+        : Array.isArray(apiCached) && apiCached.length > 0
+          ? apiCached
+          : Array.isArray(summaryCached)
+            ? summaryCached
+            : [];
+    const valid = source.filter((p) => p.id > 0);
     return prioritizePeriodsForToday(valid, todayJsDay);
   }, [todayJsDay]);
 
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [loading, setLoading] = useState(false);
-  const [syncingOffline, setSyncingOffline] = useState(false);
   const [manualQrInput, setManualQrInput] = useState('');
   const [cameraRestartKey, setCameraRestartKey] = useState(0);
 
@@ -167,7 +157,6 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
   );
   const [activeStudent, setActiveStudent] = useState<ScannedStudent | null>(null);
   const [sessionList, setSessionList] = useState<ScannedStudent[]>([]);
-  const [offlineQueue, setOfflineQueue] = useState<OfflineScanEntry[]>(loadOfflineQueue);
   const [cameraMessage, setCameraMessage] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
@@ -189,20 +178,15 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
 
   useEffect(() => {
     const controller = new AbortController();
-    apiClient
-      .get<ClassPeriodOption[]>(API_ROUTES.attendance.classes, {
-        params: { summary: 1 },
-        signal: controller.signal,
-      })
-      .then((res: AxiosResponse<ClassPeriodOption[]>) => {
-        if (controller.signal.aborted) return;
-        const rawList: ClassPeriodOption[] = Array.isArray(res.data) ? res.data : [];
+    refreshDesktopClassListCache(controller.signal)
+      .then((cachedList: CachedDesktopClassPeriod[]) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
         const validList = prioritizePeriodsForToday(
-          rawList.filter((p) => p.id > 0),
+          cachedList.filter((p) => p.id > 0),
           todayJsDay
         );
-        setPeriods(validList);
         if (validList.length > 0) {
+          setPeriods(validList);
           setSelectedPeriodId((prev) =>
             prev && validList.some((p) => p.id === prev) ? prev : validList[0].id
           );
@@ -213,39 +197,30 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
   }, [todayJsDay]);
 
   const syncOfflineScans = useCallback(async () => {
-    const queued = loadOfflineQueue();
-    if (queued.length === 0) return;
-    const batch = queued.slice(0, 500);
-    const syncedUuids = new Set(batch.map((entry) => entry.client_scan_uuid));
-    setSyncingOffline(true);
-    try {
-      const res = await apiClient.post(API_ROUTES.attendance.offlineSync, { scans: batch });
-      const remaining = loadOfflineQueue().filter(
-        (entry) => !syncedUuids.has(entry.client_scan_uuid)
-      );
-      try {
-        if (remaining.length > 0) {
-          localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(remaining));
-        } else {
-          localStorage.removeItem(OFFLINE_QUEUE_KEY);
-        }
-      } catch {}
-      if (!mountedRef.current) return;
-      setOfflineQueue(remaining);
-      invalidateApiCache();
-      window.dispatchEvent(new CustomEvent('attendsure:attendance-updated'));
+    const res = await syncNow();
+    if (!mountedRef.current) return;
+    if (res.offline) {
       showAlert({
-        title: 'Offline Scans Synced',
-        message: `Synced ${res.data?.synced_count ?? 0} scan(s) (${res.data?.duplicate_count ?? 0} duplicate).`,
-        type: 'success',
+        title: 'Still Offline',
+        message: 'Saved scans remain safe on this computer and will upload automatically once internet returns.',
+        type: 'warning',
       });
-    } catch (err) {
-      if (!mountedRef.current) return;
-      showAlert({ title: 'Sync Notice', message: extractApiError(err, 'Still offline.'), type: 'warning' });
-    } finally {
-      if (mountedRef.current) setSyncingOffline(false);
+      return;
     }
-  }, [showAlert]);
+    const summaryParts: string[] = [];
+    if (res.syncedCount > 0) summaryParts.push(`${res.syncedCount} new scan(s) uploaded`);
+    if (res.alreadySyncedCount > 0) summaryParts.push(`${res.alreadySyncedCount} already synced`);
+    if (res.rejectedCount > 0) {
+      summaryParts.push(
+        `${res.rejectedCount} rejected${res.firstRejectionReason ? ` (${res.firstRejectionReason})` : ''}`
+      );
+    }
+    showAlert({
+      title: 'Offline Scans Synced',
+      message: summaryParts.length > 0 ? summaryParts.join(' • ') + '.' : 'All attendance records are up to date.',
+      type: res.rejectedCount > 0 && res.syncedCount === 0 ? 'warning' : 'success',
+    });
+  }, [syncNow, showAlert]);
 
   const handleProcessScan = useCallback(
     async (rawCode: string) => {
@@ -267,11 +242,65 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
       inFlightSetRef.current.add(clean);
       setLoading(true);
 
-      const scanUuid = generateScanUuid();
+      const scanUuid = generateClientEventId();
+      const saveLocallyOffline = () => {
+        const localCheck = verifyDesktopQrLocallyOffline(
+          clean,
+          selectedPeriodId && selectedPeriodId > 0 ? selectedPeriodId : null
+        );
+        if (!localCheck.ok) {
+          if (soundEnabled) playFeedbackChime('ERROR');
+          showAlert({
+            title: 'Could Not Verify QR Card Offline',
+            message: localCheck.reason || 'Please scan an official AttendSure student QR ID.',
+            type: 'warning',
+          });
+          return;
+        }
+
+        const scannedAtIso = new Date().toISOString();
+        const matched = localCheck.matchedStudent;
+        const queued = enqueueDesktopOfflineScan({
+          client_event_id: scanUuid,
+          qr_token: clean,
+          period_id: selectedPeriodId && selectedPeriodId > 0 ? selectedPeriodId : null,
+          student_lrn: matched?.lrn,
+          student_name: matched?.full_name,
+          section_name: localCheck.matchedSectionName,
+          scanned_at: scannedAtIso,
+        });
+
+        const offlineStudent: ScannedStudent = {
+          student_id: matched?.student_id || 0,
+          student_name: matched?.full_name || 'Saved on This Device',
+          lrn: matched?.lrn || 'Offline',
+          section: localCheck.matchedSectionName || 'Selected Class',
+          status: 'SAVED OFFLINE',
+          scanned_at: queued.entry.scanned_at,
+          photo_url: isSafeImageUrl(matched?.photo_url) ? matched?.photo_url : null,
+          is_duplicate: queued.alreadyQueued,
+        };
+
+        setActiveStudent(offlineStudent);
+        if (!queued.alreadyQueued) {
+          setSessionList((prev) => [
+            offlineStudent,
+            ...prev.filter((p) => p.lrn !== offlineStudent.lrn || offlineStudent.lrn === 'Offline'),
+          ]);
+        }
+        if (soundEnabled) playFeedbackChime(queued.alreadyQueued ? 'WARNING' : 'SUCCESS');
+      };
+
       try {
+        if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          saveLocallyOffline();
+          return;
+        }
+
         const res = await apiClient.post(API_ROUTES.attendance.scan, {
           qr_text: clean,
           period_id: selectedPeriodId && selectedPeriodId > 0 ? selectedPeriodId : undefined,
+          client_event_id: scanUuid,
           client_scan_uuid: scanUuid,
         });
         if (!mountedRef.current) return;
@@ -307,25 +336,7 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
           return;
         }
         if (!netErr?.response) {
-          const nextQueue: OfflineScanEntry[] = [
-            ...loadOfflineQueue(),
-            {
-              qr_token: clean,
-              period_id: selectedPeriodId && selectedPeriodId > 0 ? selectedPeriodId : null,
-              scanned_at: new Date().toISOString(),
-              client_scan_uuid: scanUuid,
-            },
-          ];
-          try {
-            localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(nextQueue));
-          } catch {}
-          setOfflineQueue(nextQueue);
-          if (soundEnabled) playFeedbackChime('WARNING');
-          showAlert({
-            title: 'Saved on Device',
-            message: 'School Wi-Fi is unreachable right now. This scan is safely saved on your device and will upload automatically once connected.',
-            type: 'info',
-          });
+          saveLocallyOffline();
         } else {
           if (soundEnabled) playFeedbackChime('ERROR');
           showAlert({ title: 'Could Not Verify QR Card', message: extractApiError(err), type: 'warning' });
@@ -338,7 +349,7 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
         }
       }
     },
-    [selectedPeriodId, soundEnabled, showAlert]
+    [selectedPeriodId, soundEnabled, showAlert, isOnline]
   );
 
   processScanRef.current = handleProcessScan;
@@ -527,9 +538,10 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {offlineQueue.length > 0 && (
+            {pendingCount > 0 && (
               <button type="button" onClick={syncOfflineScans} disabled={syncingOffline} style={ui.btnPrimary}>
-                <CloudUpload size={14} /> Sync Offline ({offlineQueue.length})
+                <CloudUpload size={14} />{' '}
+                {syncingOffline ? `Syncing ${pendingCount}...` : `Sync Offline (${pendingCount})`}
               </button>
             )}
 

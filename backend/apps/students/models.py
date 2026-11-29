@@ -16,9 +16,29 @@ ENROLLMENT_STATUS_CHOICES = [
     ("TRANSFERRED_IN", "Transferred In"),
     ("TRANSFERRED_OUT", "Transferred Out"),
     ("DROPPED", "Dropped Out"),
+    ("COMPLETED", "Completed"),
 ]
 
 ACTIVE_ENROLLMENT_STATUSES = ("ENROLLED", "TRANSFERRED_IN")
+
+PROMOTION_STATUS_CHOICES = [
+    ("IN_PROGRESS", "Enrolled"),
+    ("PROMOTED", "Promoted"),
+    ("CONDITIONAL", "Conditionally Promoted"),
+    ("RETAINED", "Retained"),
+    ("COMPLETED", "Completed"),
+    ("TRANSFERRED_OUT", "Transferred Out"),
+    ("DROPPED", "Dropped"),
+]
+
+SUBJECT_REMARK_CHOICES = [
+    ("ENROLLED", "Enrolled"),
+    ("PASSED", "Passed"),
+    ("PROMOTED", "Promoted"),
+    ("INCOMPLETE", "Incomplete"),
+    ("FAILED", "Failed"),
+    ("DROPPED", "Dropped"),
+]
 
 ENROLLMENT_TYPE_CHOICES = [
     ("REGULAR", "Regular"),
@@ -161,6 +181,9 @@ class Enrollment(models.Model):
     student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name="enrollments")
     section = models.ForeignKey("school.Section", on_delete=models.CASCADE, related_name="enrollments")
     status = models.CharField(max_length=20, choices=ENROLLMENT_STATUS_CHOICES, default="ENROLLED", db_index=True)
+    promotion_status = models.CharField(
+        max_length=24, choices=PROMOTION_STATUS_CHOICES, blank=True, default="IN_PROGRESS"
+    )
     enrolled_date = models.DateField(default=timezone.localdate)
     enrollment_type = models.CharField(max_length=20, choices=ENROLLMENT_TYPE_CHOICES, default="REGULAR")
     status_date = models.DateField(null=True, blank=True)
@@ -201,3 +224,54 @@ class Enrollment(models.Model):
 
     def __str__(self) -> str:
         return f"{self.student_id} -> {self.section_id} ({self.status})"
+
+
+class StudentSubjectRecord(models.Model):
+    """
+    Strict 3NF per-enrollment subject evaluation / history record (SF10-aligned).
+    Preserves subject-level final remarks across School Years and Semesters without
+    duplicating student, section, grade level, or school year columns.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    enrollment = models.ForeignKey(
+        Enrollment, on_delete=models.CASCADE, related_name="subject_records"
+    )
+    subject = models.ForeignKey(
+        "school.Subject", on_delete=models.CASCADE, related_name="student_records"
+    )
+    class_period = models.ForeignKey(
+        "school.ClassPeriod",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="student_records",
+    )
+    subject_teacher = models.ForeignKey(
+        "accounts.TeacherProfile",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="evaluated_subject_records",
+    )
+    term_semester = models.CharField(max_length=20, default="FULL_YEAR", db_index=True)
+    final_remark = models.CharField(
+        max_length=20, choices=SUBJECT_REMARK_CHOICES, default="ENROLLED", db_index=True
+    )
+    remarks = models.CharField(max_length=255, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "student_subject_records"
+        constraints = [
+            UniqueConstraint(
+                fields=["enrollment", "subject", "term_semester"],
+                name="uq_stu_subj_enr_term",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["enrollment", "term_semester"], name="idx_stusubj_enr_term"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.enrollment_id}:{self.subject_id} ({self.final_remark})"

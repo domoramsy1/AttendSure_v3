@@ -1,10 +1,5 @@
-// AttendSure Mobile - Login Screen
+// AttendSure Mobile - Clean Sign-In Screen
 // File: D:\AttendSure_V3\mobile\src\screens\LoginScreen.tsx
-
-/**
- * AttendSure Mobile - Clean Sign-In Screen
- * File: mobile/src/screens/LoginScreen.tsx
- */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
@@ -32,7 +27,6 @@ import { apiClient } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
 import { getServerBaseUrl } from '../services/configService';
 import { isCanceledError, resolveMediaUrl, showNotice } from '../utils/helpers';
-import { ServerConfigModal } from '../components/ServerConfigModal';
 
 const SCHOOL_CACHE_KEY = 'attendsure_cached_school_profile';
 const MAX_ATTEMPTS = 5;
@@ -57,7 +51,6 @@ export const LoginScreen: React.FC = () => {
   const [school, setSchool] = useState<PublicSchoolBranding | null>(null);
   const [serverBase, setServerBase] = useState('');
   const [logoError, setLogoError] = useState(false);
-  const [serverConfigOpen, setServerConfigOpen] = useState(false);
 
   const passwordRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
   const attemptsRef = useRef(0);
@@ -107,7 +100,10 @@ export const LoginScreen: React.FC = () => {
   const handleSignIn = async () => {
     if (Date.now() < lockedUntilRef.current) {
       const waitSec = Math.ceil((lockedUntilRef.current - Date.now()) / 1000);
-      return showNotice('Please Wait', `Too many unsuccessful tries. Wait ${waitSec} seconds before trying again.`);
+      return showNotice(
+        'Please Wait',
+        `Too many unsuccessful tries. Wait ${waitSec} seconds before trying again.`
+      );
     }
 
     const userClean = cleanText(username, 150);
@@ -128,7 +124,7 @@ export const LoginScreen: React.FC = () => {
       }
       const anyErr = err as { response?: unknown };
       const msg = !anyErr?.response
-        ? 'Cannot reach the school server. Check your Wi-Fi connection and try again.'
+        ? 'Cannot reach the school server. Check your internet connection and try again.'
         : getFriendlyErrorMessage(err, 'Incorrect username or password. Please try again.');
       showNotice('Sign In Failed', msg);
     } finally {
@@ -139,7 +135,6 @@ export const LoginScreen: React.FC = () => {
   };
 
   const safeLogoUrl = resolveMediaUrl(school?.school_logo || school?.left_logo, serverBase);
-
   const brandName = school?.school_name ? cleanText(school.school_name, 120) : 'AttendSure';
 
   return (
@@ -289,45 +284,8 @@ export const LoginScreen: React.FC = () => {
               )}
             </TouchableOpacity>
           </View>
-
-          <View style={styles.serverFooter}>
-            <TouchableOpacity
-              style={[
-                styles.serverBtn,
-                {
-                  backgroundColor: palette.surface,
-                  borderColor: palette.borderStrong,
-                },
-              ]}
-              onPress={() => setServerConfigOpen(true)}
-              activeOpacity={0.8}
-              accessibilityRole="button"
-              accessibilityLabel="Server Settings"
-            >
-              <Ionicons name="server-outline" size={16} color={palette.primary} />
-              <Text style={[styles.serverBtnText, { color: palette.primary }]}>
-                Server Settings
-              </Text>
-            </TouchableOpacity>
-            {serverBase ? (
-              <Text
-                style={[styles.serverAddressHint, { color: palette.textMuted }]}
-                numberOfLines={1}
-              >
-                {serverBase}
-              </Text>
-            ) : null}
-          </View>
         </ScrollView>
       </KeyboardAvoidingView>
-
-      <ServerConfigModal
-        visible={serverConfigOpen}
-        onClose={() => {
-          setServerConfigOpen(false);
-          void loadSchoolBranding();
-        }}
-      />
     </SafeAreaView>
   );
 };
@@ -421,30 +379,6 @@ const styles = StyleSheet.create({
     fontSize: 15.5,
     fontWeight: '800',
     letterSpacing: 0.2,
-  },
-  serverFooter: {
-    marginTop: 20,
-    alignItems: 'center',
-    gap: 6,
-  },
-  serverBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 7,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 12,
-    borderWidth: 1,
-  },
-  serverBtnText: {
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  serverAddressHint: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    maxWidth: '90%',
   },
 });
 

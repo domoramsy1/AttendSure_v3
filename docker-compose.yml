@@ -1,8 +1,6 @@
 # AttendSure Deploy - Docker Compose Services
 # File: D:\AttendSure_V3\docker-compose.yml
 
-# D:\AttendSure_V3\docker-compose.yml
-
 services:
   redis:
     image: redis:7.2-alpine
@@ -39,12 +37,15 @@ services:
 
   web_blue:
     build: ./backend
+    image: attendsure_backend:latest
     container_name: attendsure_web_blue
     command: gunicorn config.wsgi:application -c gunicorn.conf.py
     ports:
       - "127.0.0.1:8001:8001"
     env_file:
       - path: ./backend/.env
+        required: false
+      - path: ./.env.prod
         required: false
     environment:
       - PORT=8001
@@ -67,13 +68,16 @@ services:
     restart: always
 
   web_green:
-    build: ./backend
+    image: attendsure_backend:latest
+    pull_policy: never
     container_name: attendsure_web_green
     command: gunicorn config.wsgi:application -c gunicorn.conf.py
     ports:
       - "127.0.0.1:8002:8002"
     env_file:
       - path: ./backend/.env
+        required: false
+      - path: ./.env.prod
         required: false
     environment:
       - PORT=8002
@@ -99,6 +103,7 @@ services:
     build:
       context: .
       dockerfile: deploy/Dockerfile.nginx
+    image: attendsure_nginx:latest
     container_name: attendsure_nginx
     ports:
       - "80:80"
@@ -111,11 +116,14 @@ services:
     restart: always
 
   celery_worker:
-    build: ./backend
+    image: attendsure_backend:latest
+    pull_policy: never
     container_name: attendsure_celery_worker
     command: celery -A config worker -l info --concurrency=4
     env_file:
       - path: ./backend/.env
+        required: false
+      - path: ./.env.prod
         required: false
     environment:
       - SECRET_KEY=${SECRET_KEY:-replace_with_strong_64_char_production_secret_key}
@@ -135,11 +143,14 @@ services:
     restart: always
 
   celery_beat:
-    build: ./backend
+    image: attendsure_backend:latest
+    pull_policy: never
     container_name: attendsure_celery_beat
     command: celery -A config beat -l info
     env_file:
       - path: ./backend/.env
+        required: false
+      - path: ./.env.prod
         required: false
     environment:
       - SECRET_KEY=${SECRET_KEY:-replace_with_strong_64_char_production_secret_key}

@@ -26,6 +26,7 @@ import { apiClient } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
 import { useAuth } from '../context/AuthContext';
 import { useThemeMode } from '../context/ThemeContext';
+import { useOfflineSync } from '../context/OfflineSyncContext';
 import { useTeacherDutyLocation } from '../context/TeacherDutyLocationContext';
 import { getFriendlyErrorMessage, type ThemePalette } from '../constants/theme';
 import { canScanStudentQr } from '../utils/permissions';
@@ -33,9 +34,10 @@ import { isCanceledError, resolveMediaUrl, showNotice } from '../utils/helpers';
 import { getServerBaseUrl } from '../services/configService';
 import { getOrCreateDeviceUuid } from '../services/deviceService';
 import {
-  enqueueOfflineQrScan,
-  getQueuedQrScans,
-  syncOfflineQrScans,
+  enqueueOfflineQrScanDetailed,
+  getCachedMobileClassLists,
+  refreshMobileClassListCache,
+  verifyMobileQrLocallyOffline,
 } from '../services/offlineQueue';
 import {
   playScanErrorSound,
@@ -70,7 +72,11 @@ const makeUuid = (): string => {
   if (typeof Crypto.randomUUID === 'function') {
     return Crypto.randomUUID();
   }
-  return `scan-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 };
 
 const withLocationTimeout = <T,>(promise: Promise<T>, timeoutMs: number): Promise<T> =>
@@ -114,6 +120,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
   const insets = useSafeAreaInsets();
   const { user, refreshUser } = useAuth();
   const { palette, fonts } = useThemeMode();
+  const { isOnline, isSyncing: syncingQr, pendingQrCount: queuedQrCount, syncNow } = useOfflineSync();
   const { setLocalOnDuty } = useTeacherDutyLocation();
   const styles = useMemo(() => createStyles(palette, fonts), [palette, fonts]);
   const [permission, requestPermission] = useCameraPermissions();
@@ -131,8 +138,6 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
 
   const [classes, setClasses] = useState<ClassOption[]>([]);
   const [selectedPeriodId, setSelectedPeriodId] = useState<number | null>(null);
-  const [queuedQrCount, setQueuedQrCount] = useState<number>(0);
-  const [syncingQr, setSyncingQr] = useState<boolean>(false);
   const [qrBusy, setQrBusy] = useState<boolean>(false);
   const [lastScan, setLastScan] = useState<ScanCardResult | null>(null);
 
@@ -154,38 +159,51 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
   const phoneModelLabel = useMemo(() => getRealDeviceModel() || 'This Phone', []);
 
   const loadAssignedClasses = useCallback(async () => {
-    try {
-      const [clsRes, queued, base] = await Promise.all([
-        apiClient.get(ENDPOINTS.ATTENDANCE_CLASSES, { params: { summary: '1' } }),
-        getQueuedQrScans(),
-        getServerBaseUrl(),
-      ]);
-      if (!isMountedRef.current) return;
-      if (base) setServerBase(base);
+    const applyMappedList = (
+      rawList: Array<{
+        schedule_id: number;
+        section_name: string;
+        subject_code: string;
+        subject_title: string;
+        time_display: string;
+        day_of_week?: string;
+      }>
+    ) => {
       const todayJsDay = new Date().getDay();
-      const raw = Array.isArray(clsRes.data) ? clsRes.data : clsRes.data?.results || [];
-      const mapped: ClassOption[] = raw
-        .filter((item: any) => item.subject_code !== 'ADV')
-        .map((item: any) => ({
-          schedule_id: Number(item.schedule_id || item.id),
-          section_name: String(item.section_name || item.name || 'Section'),
-          subject_code: String(item.subject_code || 'CLASS'),
-          subject_title: String(item.subject_title || item.subject_name || 'Class'),
-          time_display: String(item.time_display || ''),
-          day_of_week: String(item.day_of_week || 'ALL_WEEKDAYS'),
-        }));
-      const list: ClassOption[] = [
+      const mapped: ClassOption[] = rawList.map((item) => ({
+        schedule_id: Number(item.schedule_id),
+        section_name: String(item.section_name || 'Section'),
+        subject_code: String(item.subject_code || 'CLASS'),
+        subject_title: String(item.subject_title || 'Class'),
+        time_display: String(item.time_display || ''),
+        day_of_week: String(item.day_of_week || 'ALL_WEEKDAYS'),
+      }));
+      const ordered: ClassOption[] = [
         ...mapped.filter((c) => periodRunsOnJsDay(c.day_of_week, todayJsDay)),
         ...mapped.filter((c) => !periodRunsOnJsDay(c.day_of_week, todayJsDay)),
       ];
-      setClasses(list);
+      setClasses(ordered);
       setSelectedPeriodId((prev) =>
-        prev && list.some((c) => c.schedule_id === prev) ? prev : list[0]?.schedule_id || null
+        prev && ordered.some((c) => c.schedule_id === prev) ? prev : ordered[0]?.schedule_id || null
       );
-      setQueuedQrCount(queued.length);
-    } catch {
-      const queued = await getQueuedQrScans().catch(() => []);
-      if (isMountedRef.current) setQueuedQrCount(queued.length);
+    };
+
+    // Load locally cached class lists immediately so Airplane Mode shows periods right away
+    const [cachedPeriods, base] = await Promise.all([
+      getCachedMobileClassLists().catch(() => []),
+      getServerBaseUrl().catch(() => ''),
+    ]);
+    if (!isMountedRef.current) return;
+    if (base) setServerBase(base);
+    if (cachedPeriods.length > 0) {
+      applyMappedList(cachedPeriods);
+    }
+
+    // Refresh full class lists + signed QR cache when online
+    const freshPeriods = await refreshMobileClassListCache();
+    if (!isMountedRef.current) return;
+    if (freshPeriods.length > 0) {
+      applyMappedList(freshPeriods);
     }
   }, []);
 
@@ -238,23 +256,15 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
 
   const handleSyncQueuedScans = async () => {
     if (syncingQr) return;
-    setSyncingQr(true);
-    try {
-      const res = await syncOfflineQrScans();
-      if (!isMountedRef.current) return;
-      setQueuedQrCount(res.remaining);
-      if (res.synced > 0) {
-        DeviceEventEmitter.emit(ATTENDANCE_UPDATED_EVENT, { syncedCount: res.synced });
-      }
-      showNotice(
-        'Saved Scans Uploaded',
-        res.synced > 0
-          ? `Uploaded ${res.synced} saved student scan(s). Remaining on phone: ${res.remaining}.`
-          : 'Your phone is still offline. Saved scans remain safe on your phone and will sync automatically.'
-      );
-    } finally {
-      if (isMountedRef.current) setSyncingQr(false);
-    }
+    const res = await syncNow(true);
+    if (!isMountedRef.current) return;
+    showNotice(
+      res.synced > 0 ? 'Saved Scans Uploaded' : 'Offline Sync Status',
+      res.synced > 0
+        ? `Uploaded ${res.synced} saved student scan(s). Remaining on phone: ${res.remaining}.`
+        : res.errorMessage ||
+            'Your phone is still offline. Saved scans remain safe on your phone and will sync automatically.'
+    );
   };
 
   const handleStudentQrScanned = async (event: BarcodeScanningResult) => {
@@ -291,10 +301,71 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
     setQrBusy(true);
 
     const scanUuid = makeUuid();
+    const saveOfflineScanLocally = async () => {
+      const offlineTime = format12HourTime(new Date());
+      const localCheck = await verifyMobileQrLocallyOffline(rawQr, selectedPeriodId);
+      if (!isMountedRef.current) return;
+
+      if (!localCheck.ok) {
+        setScanPhotoFailed(false);
+        setLastScan({
+          ok: false,
+          studentName: 'Card Could Not Be Verified',
+          statusLabel: '',
+          timestamp: offlineTime,
+          photoUrl: null,
+          errorDetail:
+            localCheck.reason ||
+            'Please scan an official AttendSure student QR ID for the selected class.',
+        });
+        void playScanErrorSound();
+        return;
+      }
+
+      const matched = localCheck.matchedStudent;
+      const queued = await enqueueOfflineQrScanDetailed({
+        client_event_id: scanUuid,
+        client_scan_uuid: scanUuid,
+        qr_token: rawQr,
+        period_id: selectedPeriodId,
+        student_lrn: matched?.lrn,
+        student_name: matched?.full_name,
+        section_name: localCheck.matchedSectionName,
+        scan_type: 'CLASS_QR',
+        scanned_at: new Date().toISOString(),
+      });
+      if (!isMountedRef.current) return;
+
+      const resolvedPhoto = resolveMediaUrl(matched?.photo_url, serverBase);
+      setScanPhotoFailed(false);
+      setLastScan({
+        ok: true,
+        isDuplicate: queued.alreadyQueued,
+        studentName: matched?.full_name || 'Saved on This Device',
+        statusLabel: 'SAVED OFFLINE',
+        timestamp: queued.alreadyQueued
+          ? `${offlineTime} • Already saved on this phone`
+          : `${offlineTime} • Saved on this phone — will sync automatically`,
+        photoUrl: resolvedPhoto,
+      });
+      if (queued.alreadyQueued) {
+        void playScanWarningSound();
+      } else {
+        void playScanSuccessSound();
+      }
+    };
+
     try {
+      // Fast offline path in Airplane Mode: zero waiting for network timeouts
+      if (!isOnline) {
+        await saveOfflineScanLocally();
+        return;
+      }
+
       const res = await apiClient.post(ENDPOINTS.ATTENDANCE_SCAN, {
         qr_text: rawQr,
         period_id: selectedPeriodId,
+        client_event_id: scanUuid,
         client_scan_uuid: scanUuid,
       });
       if (!isMountedRef.current) return;
@@ -331,25 +402,9 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
       const httpStatus = (err as { response?: { status?: number } })?.response?.status;
       const offlineTime = format12HourTime(new Date());
 
-      if (!httpStatus) {
-        const nextCount = await enqueueOfflineQrScan({
-          client_scan_uuid: scanUuid,
-          qr_token: rawQr,
-          period_id: selectedPeriodId,
-          scanned_at: new Date().toISOString(),
-        });
-        if (!isMountedRef.current) return;
-        setQueuedQrCount(nextCount);
-        setScanPhotoFailed(false);
-        setLastScan({
-          ok: true,
-          isDuplicate: true,
-          studentName: 'Saved on Phone',
-          statusLabel: 'SAVED OFFLINE',
-          timestamp: `${offlineTime} • Will sync automatically`,
-          photoUrl: null,
-        });
-        void playScanWarningSound();
+      // Save locally if offline OR if server is momentarily busy (429 / 5xx) so zero scans are ever lost
+      if (!httpStatus || httpStatus === 429 || httpStatus >= 500) {
+        await saveOfflineScanLocally();
       } else {
         setLastScan({
           ok: false,

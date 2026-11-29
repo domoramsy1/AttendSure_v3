@@ -64,6 +64,10 @@ export const ENDPOINTS = {
 
   // Official Reports & Dashboard
   DASHBOARD_OVERVIEW: 'v1/reports/dashboard/',
+  FILTER_METADATA: 'v1/reports/filter-metadata/',
+  STUDENT_ACADEMIC_RECORDS: 'v1/reports/student-academic-records/',
+  MY_ATTENDANCE_HISTORY: 'v1/reports/my-attendance-history/',
+  STUDENT_ATTENDANCE_HISTORY: 'v1/reports/student-attendance-history/',
   SYSTEM_STATUS: 'v1/reports/system-status/',
   EMPLOYEE_DTR: 'v1/reports/dtr/',
   REPORT_SF1: 'v1/reports/sf1/',
