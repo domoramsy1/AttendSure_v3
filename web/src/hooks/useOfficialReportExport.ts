@@ -120,6 +120,10 @@ export function useOfficialReportExport<TReport>({
     logAudit('PRINT', meta);
     setIsPrinting(true);
     setTimeout(() => {
+      if (typeof window !== 'undefined' && window.attendSureDesktop?.printPage) {
+        void window.attendSureDesktop.printPage().finally(() => setIsPrinting(false));
+        return;
+      }
       window.print();
       setTimeout(() => setIsPrinting(false), 400);
     }, 180);

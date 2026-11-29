@@ -15,6 +15,7 @@ from apps.accounts.selectors import (
 from apps.attendance.models import DailyAttendance, ExitPass
 from apps.school.models import SchoolSettings
 from apps.school.selectors import format_section_label
+from common.cache_utils import get_cache_version, get_or_compute_cached, request_cache_host
 from common.media import build_media_url
 from common.permissions import is_school_leader
 from common.time_utils import (
@@ -134,6 +135,23 @@ def get_campus_boundary_overview(*, user, request=None) -> dict:
     Only pings recorded TODAY count toward live Inside/Outside Campus status;
     older pings from previous days show as Off Duty / No Ping Today.
     """
+    today = timezone.localdate()
+    leader = is_school_leader(user)
+    ver_campus = get_cache_version("campus")
+    ver_school = get_cache_version("school")
+    host_key = request_cache_host(request)
+    cache_key = (
+        f"campus:overview:v{ver_campus}:s{ver_school}:u{getattr(user, 'id', 0)}"
+        f":l{int(leader)}:{today}:{host_key}"
+    )
+    return get_or_compute_cached(
+        cache_key,
+        lambda: _compute_campus_boundary_overview(user=user, request=request),
+        timeout=10,
+    )
+
+
+def _compute_campus_boundary_overview(*, user, request=None) -> dict:
     now_dt = timezone.now()
     today = timezone.localdate()
     today_start, today_end = local_day_bounds(today)

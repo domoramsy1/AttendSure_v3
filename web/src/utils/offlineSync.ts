@@ -352,6 +352,35 @@ interface ServerOfflineSyncResponse {
   results?: ServerOfflineItemResult[];
 }
 
+function hasActiveAuthSession(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  return Boolean(
+    localStorage.getItem('attendsure_access') || localStorage.getItem('attendsure_token')
+  );
+}
+
+export async function checkDesktopServerHealth(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
+  try {
+    const res = await apiClient.get<{ ok?: boolean; status?: string; database?: string }>(
+      API_ROUTES.health.db,
+      { params: { nocache: 1 }, timeout: 5000 }
+    );
+    const healthy =
+      res.status >= 200 &&
+      res.status < 300 &&
+      (res.data?.ok === true || res.data?.status === 'CONNECTED' || res.data?.database === 'CONNECTED');
+    if (healthy && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('attendsure:server-online'));
+    }
+    return healthy;
+  } catch {
+    return false;
+  }
+}
+
 export async function syncDesktopOfflineQueue(): Promise<DesktopSyncSummary> {
   if (syncInFlight) return syncInFlight;
 
@@ -366,8 +395,7 @@ export async function syncDesktopOfflineQueue(): Promise<DesktopSyncSummary> {
     };
   }
 
-  const hasToken = Boolean(localStorage.getItem('attendsure_token'));
-  if (!hasToken || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+  if (!hasActiveAuthSession() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
     return {
       syncedCount: 0,
       alreadySyncedCount: 0,
@@ -468,14 +496,21 @@ export function startDesktopAutoSync(): void {
   if (autoSyncStarted || typeof window === 'undefined') return;
   autoSyncStarted = true;
 
-  const handleOnline = () => {
-    emitSyncStateChanged();
-    if (loadDesktopOfflineQueue().length > 0) {
-      void syncDesktopOfflineQueue();
+  const attemptHealthyAutoSync = async (refreshLists = false) => {
+    if (!navigator.onLine || !hasActiveAuthSession()) return;
+    const healthy = await checkDesktopServerHealth();
+    if (!healthy) return;
+    if (loadDesktopOfflineQueue().length > 0 && !syncInFlight) {
+      await syncDesktopOfflineQueue();
     }
-    if (localStorage.getItem('attendsure_token')) {
+    if (refreshLists) {
       void refreshDesktopClassListCache();
     }
+  };
+
+  const handleOnline = () => {
+    emitSyncStateChanged();
+    void attemptHealthyAutoSync(true);
   };
 
   const handleOffline = () => {
@@ -495,12 +530,12 @@ export function startDesktopAutoSync(): void {
   if (retryIntervalId) clearInterval(retryIntervalId);
   retryIntervalId = setInterval(() => {
     if (navigator.onLine && loadDesktopOfflineQueue().length > 0 && !syncInFlight) {
-      void syncDesktopOfflineQueue();
+      void attemptHealthyAutoSync(false);
     }
   }, AUTO_RETRY_INTERVAL_MS);
 
   if (navigator.onLine && loadDesktopOfflineQueue().length > 0) {
-    void syncDesktopOfflineQueue();
+    void attemptHealthyAutoSync(false);
   }
 }
 

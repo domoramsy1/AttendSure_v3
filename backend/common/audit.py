@@ -5,6 +5,7 @@ import logging
 from django.db import transaction
 from rest_framework import viewsets
 
+from common.cache_utils import bump_cache_version
 from common.request_logger import extract_client_ip
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ class AuditedModelViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         instance = serializer.save()
+        bump_cache_version("school", "attendance", "campus", "dtr")
         record_audit_log(
             request=self.request,
             table_name=instance._meta.db_table,
@@ -62,6 +64,7 @@ class AuditedModelViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         changed = list(serializer.validated_data.keys())
         instance = serializer.save()
+        bump_cache_version("school", "attendance", "campus", "dtr")
         record_audit_log(
             request=self.request,
             table_name=instance._meta.db_table,
@@ -74,6 +77,7 @@ class AuditedModelViewSet(viewsets.ModelViewSet):
         table_name = instance._meta.db_table
         record_id = instance.pk or 0
         instance.delete()
+        bump_cache_version("school", "attendance", "campus", "dtr")
         record_audit_log(
             request=self.request,
             table_name=table_name,

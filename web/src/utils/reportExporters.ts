@@ -445,6 +445,11 @@ export const printHtmlWithPageSetup = (opts: {
 </body>
 </html>`;
 
+  if (typeof window !== 'undefined' && window.attendSureDesktop?.printHtml) {
+    void window.attendSureDesktop.printHtml(fullHtml);
+    return;
+  }
+
   const blob = new Blob([fullHtml], { type: 'text/html;charset=utf-8' });
   const blobUrl = URL.createObjectURL(blob);
   const iframe = document.createElement('iframe');

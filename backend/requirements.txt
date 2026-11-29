@@ -9,6 +9,8 @@ celery==5.7.0
 redis==8.1.0
 python-dotenv==1.2.3
 gunicorn==27.0.1
+uvicorn==0.55.0
+a2wsgi==1.10.10
 requests==2.34.2
 PyJWT==2.15.1
 cryptography==50.0.2

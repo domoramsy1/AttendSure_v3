@@ -1,13 +1,56 @@
 {
   "name": "frontend",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.1",
+  "description": "AttendSure desktop app for school attendance, campus GPS monitoring, and official DepEd reports.",
+  "author": "AttendSure",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "desktop:dev": "node electron/dev-runner.cjs",
+    "desktop:preview": "npm run build && node electron/dev-runner.cjs --preview",
+    "desktop:build": "npm run build && electron-builder --win nsis",
+    "desktop:portable": "npm run build && electron-builder --win portable"
+  },
+  "build": {
+    "appId": "ph.attendsure.desktop",
+    "productName": "AttendSure",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "!electron/dev-runner.cjs",
+      "build/icon.png"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "portable": {
+      "artifactName": "AttendSure-Portable-${version}.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AttendSure",
+      "artifactName": "AttendSure-Setup-${version}.exe"
+    }
   },
   "dependencies": {
     "axios": "^1.20.0",
@@ -27,6 +70,8 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-legacy": "^8.2.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
     "eslint": "^10.11.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.7",

@@ -25,6 +25,7 @@ from apps.campus.models import (
 from apps.school.models import ClassPeriod, SchoolHoliday, Section
 from apps.school.selectors import format_section_label, get_school_metadata
 from apps.students.models import Enrollment, Student
+from common.cache_utils import get_cache_version, get_or_compute_cached, request_cache_host
 from common.exceptions import AppError
 from common.media import build_media_url
 from common.permissions import get_user_role, is_school_leader
@@ -35,13 +36,19 @@ def get_dashboard_overview(*, user, request=None) -> dict:
     started = time_module.perf_counter()
     leader = is_school_leader(user)
     cache_key = "dashboard:leader" if leader else f"dashboard:teacher:{user.id}"
-    cached = cache.get(cache_key)
-    if cached:
-        cached["analytics"]["average_latency_ms"] = max(
-            1, round((time_module.perf_counter() - started) * 1000)
-        )
-        return cached
 
+    def _compute() -> dict:
+        return _compute_dashboard_overview(user=user, leader=leader, request=request, started=started)
+
+    cached = get_or_compute_cached(cache_key, _compute, timeout=15)
+    result = dict(cached)
+    analytics = dict(result.get("analytics") or {})
+    analytics["average_latency_ms"] = max(1, round((time_module.perf_counter() - started) * 1000))
+    result["analytics"] = analytics
+    return result
+
+
+def _compute_dashboard_overview(*, user, leader: bool, request=None, started: float) -> dict:
     today = timezone.localdate()
     today_start, today_end = local_day_bounds(today)
     now = timezone.now()
@@ -222,7 +229,6 @@ def get_dashboard_overview(*, user, request=None) -> dict:
         },
         "database": {"status": "CONNECTED"},
     }
-    cache.set(cache_key, payload, timeout=15)
     return payload
 
 
@@ -357,6 +363,40 @@ def get_monthly_dtr_data(
     request=None,
 ) -> dict:
     """Computes Civil Service Form 48 rows from real database check-in logs, GPS pings, and loafing incidents."""
+    safe_month = max(1, min(12, int(month)))
+    safe_year = int(year)
+    today = timezone.localdate()
+    ver_dtr = get_cache_version("dtr")
+    ver_campus = get_cache_version("campus")
+    ver_school = get_cache_version("school")
+    host_key = request_cache_host(request)
+    cache_key = (
+        f"rep:dtr:v{ver_dtr}:c{ver_campus}:s{ver_school}:u{getattr(user, 'id', 0)}"
+        f":t{teacher_id or 0}:m{safe_month}:y{safe_year}:l{int(list_only)}:{today}:{host_key}"
+    )
+    return get_or_compute_cached(
+        cache_key,
+        lambda: _compute_monthly_dtr_data(
+            user=user,
+            month=safe_month,
+            year=safe_year,
+            teacher_id=teacher_id,
+            list_only=list_only,
+            request=request,
+        ),
+        timeout=15,
+    )
+
+
+def _compute_monthly_dtr_data(
+    *,
+    user,
+    month: int,
+    year: int,
+    teacher_id: int | None = None,
+    list_only: bool = False,
+    request=None,
+) -> dict:
     month = max(1, min(12, int(month)))
     year = int(year)
     role = get_user_role(user)

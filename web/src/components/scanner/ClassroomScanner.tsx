@@ -437,7 +437,9 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
         );
       } else {
         setCameraMessage(
-          'Camera permission was blocked. Allow camera access in your browser address bar, then click Retry Camera.'
+          window.attendSureDesktop?.isDesktopApp
+            ? 'Camera permission was blocked. Allow camera access in Windows Privacy & Security settings, then click Retry Camera.'
+            : 'Camera permission was blocked. Allow camera access in your browser address bar, then click Retry Camera.'
         );
       }
     });

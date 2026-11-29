@@ -67,7 +67,10 @@ if (typeof window !== 'undefined') {
   if (idle) idle(applyAppFavicon);
   else setTimeout(applyAppFavicon, 600);
 
-  if ('serviceWorker' in navigator && window.isSecureContext) {
+  const isDesktopApp =
+    window.location.protocol === 'app:' || Boolean(window.attendSureDesktop?.isDesktopApp);
+
+  if (!isDesktopApp && 'serviceWorker' in navigator && window.isSecureContext) {
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
         // Non-blocking fallback when service workers are unavailable

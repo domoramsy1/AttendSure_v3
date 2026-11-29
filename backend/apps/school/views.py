@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.models import TeacherProfile
 from common.audit import AuditedModelViewSet, record_audit_log
+from common.cache_utils import bump_cache_version
 from common.permissions import IsSystemAdminOrReadOnly, IsTeacherOrLeader, is_system_admin
 from common.sorting import sort_sections
 from .models import GradeLevel, Room, SchoolHoliday, SchoolSettings, SchoolYear, Section, Subject
@@ -152,6 +153,7 @@ class SchoolSettingsView(APIView):
         serializer.is_valid(raise_exception=True)
         saved = migrate_inline_logos_to_files(serializer.save())
         cache.delete_many([SCHOOL_META_CACHE_KEY, "reports:system_status", "campus:active_boundary"])
+        bump_cache_version("school", "campus", "dtr")
 
         record_audit_log(
             request=request,
@@ -175,6 +177,7 @@ class SchoolSettingsView(APIView):
             setattr(school, field, None)
             school.save(update_fields=[field, "updated_at"])
             cache.delete_many([SCHOOL_META_CACHE_KEY, "reports:system_status"])
+            bump_cache_version("school", "dtr")
             record_audit_log(
                 request=request,
                 table_name=school._meta.db_table,
@@ -232,6 +235,7 @@ class SchoolHolidayViewSet(AuditedModelViewSet):
             SchoolSettings.objects.all().update(weekend_rest_enabled=enabled)
             cache.set(WEEKEND_REST_CACHE_KEY, enabled, timeout=300)
             cache.delete(SCHOOL_META_CACHE_KEY)
+            bump_cache_version("school", "dtr")
             record_audit_log(
                 request=request,
                 table_name=SchoolHoliday._meta.db_table,

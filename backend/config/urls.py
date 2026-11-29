@@ -17,6 +17,7 @@ def serve_cached_media(request, path):
     origin = request.headers.get("Origin", "")
     if origin and origin in getattr(settings, "CORS_ALLOWED_ORIGINS", []):
         response["Access-Control-Allow-Origin"] = origin
+        response["Vary"] = "Origin"
     return response
 
 

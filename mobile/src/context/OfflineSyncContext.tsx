@@ -137,7 +137,7 @@ export const OfflineSyncProvider: React.FC<{ children: React.ReactNode }> = ({ c
         if (qrRes.synced > 0) {
           isOnlineRef.current = true;
           if (isMountedRef.current) setIsOnline(true);
-          DeviceEventEmitter.emit('attendsure:attendance-updated', { syncedCount: qrRes.synced });
+          // Note: syncOfflineQrScans() already emits 'attendsure:attendance-updated' once on success.
         }
 
         const latestQrCount = (await getQueuedQrScans().catch(() => [])).length;

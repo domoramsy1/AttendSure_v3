@@ -70,14 +70,18 @@ if DEBUG or "test" in sys.argv:
         if _safe_host not in ALLOWED_HOSTS:
             ALLOWED_HOSTS.append(_safe_host)
 
+_DESKTOP_APP_ORIGIN = "app://attendsure"
+
 CSRF_TRUSTED_ORIGINS = [
     o.strip()
     for o in os.getenv(
         "CSRF_TRUSTED_ORIGINS",
-        "https://attendsure.tailfda8ed.ts.net,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8081,http://127.0.0.1:8081,http://macasandig.attendsure.com.ph,https://macasandig.attendsure.com.ph",
+        "https://attendsure.tailfda8ed.ts.net,app://attendsure,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8081,http://127.0.0.1:8081,http://macasandig.attendsure.com.ph,https://macasandig.attendsure.com.ph",
     ).split(",")
     if o.strip() and o.strip() != "*"
 ]
+if _DESKTOP_APP_ORIGIN not in CSRF_TRUSTED_ORIGINS:
+    CSRF_TRUSTED_ORIGINS.append(_DESKTOP_APP_ORIGIN)
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -242,8 +246,10 @@ SIMPLE_JWT = {
 
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_CREDENTIALS = True
+CORS_EXPOSE_HEADERS = ["Content-Disposition"]
 _DEFAULT_CORS_ORIGINS = (
     "https://attendsure.tailfda8ed.ts.net,"
+    "app://attendsure,"
     "http://localhost:5173,"
     "http://127.0.0.1:5173,"
     "http://localhost:5174,"
@@ -262,6 +268,8 @@ CORS_ALLOWED_ORIGINS = [
     for o in os.getenv("CORS_ALLOWED_ORIGINS", _DEFAULT_CORS_ORIGINS).split(",")
     if o.strip() and o.strip() != "*"
 ]
+if _DESKTOP_APP_ORIGIN not in CORS_ALLOWED_ORIGINS:
+    CORS_ALLOWED_ORIGINS.append(_DESKTOP_APP_ORIGIN)
 
 if DEBUG:
     for _lan_ip in _DETECTED_LAN_IPS:

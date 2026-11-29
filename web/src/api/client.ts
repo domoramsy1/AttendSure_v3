@@ -67,6 +67,8 @@ const isLocalOrLanHost = (hostname: string): boolean =>
   hostname.startsWith('172.') ||
   hostname.endsWith('.local');
 
+const PRODUCTION_DESKTOP_API_URL = 'https://attendsure.tailfda8ed.ts.net';
+
 export const resolveBaseUrl = (): string => {
   const envUrl = import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL;
   if (envUrl && typeof envUrl === 'string' && envUrl.trim()) {
@@ -75,6 +77,9 @@ export const resolveBaseUrl = (): string => {
 
   if (typeof window !== 'undefined') {
     const { protocol, hostname, port } = window.location;
+    if (protocol === 'app:' || window.attendSureDesktop?.isDesktopApp) {
+      return PRODUCTION_DESKTOP_API_URL;
+    }
     // Standard HTTP/HTTPS ports (80/443) are served behind Nginx reverse proxy on the same origin.
     if (!port || port === '80' || port === '443') {
       return `${protocol}//${hostname}`;
@@ -93,6 +98,23 @@ export const resolveBaseUrl = (): string => {
   }
 
   return 'http://127.0.0.1:8000';
+};
+
+export const resolveMediaUrl = (rawUrl?: string | null): string | null => {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('http://') && (trimmed.includes('.ts.net/') || trimmed.includes('.trycloudflare.com/'))) {
+    return `https://${trimmed.slice('http://'.length)}`;
+  }
+  if (
+    trimmed.startsWith('/media/') &&
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'app:' || window.attendSureDesktop?.isDesktopApp)
+  ) {
+    return `${resolveBaseUrl()}${trimmed}`;
+  }
+  return trimmed;
 };
 
 export const normalizeApiPath = (rawUrl: string): string => {

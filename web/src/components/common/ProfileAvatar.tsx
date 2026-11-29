@@ -11,6 +11,7 @@ import React, { useState, useEffect } from 'react';
 import { User } from 'lucide-react';
 import { useTheme } from '../../context/ThemeContext';
 import { isSafeImageUrl } from '../../theme/tokens';
+import { resolveMediaUrl } from '../../api/client';
 
 interface ProfileAvatarProps {
   photoUrl?: string | null;
@@ -32,7 +33,8 @@ export const ProfileAvatar: React.FC<ProfileAvatarProps> = ({
     setImageFailed(false);
   }, [photoUrl]);
 
-  const hasPhoto = isSafeImageUrl(photoUrl);
+  const resolvedPhotoUrl = isSafeImageUrl(photoUrl) ? resolveMediaUrl(photoUrl) : null;
+  const hasPhoto = Boolean(resolvedPhotoUrl);
 
   return (
     <div
@@ -52,7 +54,7 @@ export const ProfileAvatar: React.FC<ProfileAvatarProps> = ({
     >
       {hasPhoto && !imageFailed ? (
         <img
-          src={photoUrl!}
+          src={resolvedPhotoUrl!}
           alt={name}
           style={{ width: '100%', height: '100%', objectFit: 'cover' }}
           onError={() => setImageFailed(true)}

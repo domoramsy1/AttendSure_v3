@@ -10,6 +10,7 @@ import React, { Suspense, lazy, startTransition, useState, useEffect, useMemo, u
 import apiClient, {
   clearApiClientCache,
   prefetchApiGet,
+  resolveMediaUrl,
   revokeCurrentDeviceSession,
   warmupRoleEndpoints,
 } from './api/client';
@@ -235,7 +236,7 @@ const AppContent: React.FC = () => {
 
   const [userPhoto, setUserPhoto] = useState<string | null>(() => {
     const saved = localStorage.getItem('attendsure_user_photo');
-    return isSafeImageUrl(saved) ? saved : null;
+    return isSafeImageUrl(saved) ? resolveMediaUrl(saved) : null;
   });
   const [canTeach, setCanTeach] = useState<boolean>(() => {
     const raw = localStorage.getItem('attendsure_can_teach');
@@ -435,7 +436,7 @@ const AppContent: React.FC = () => {
         setIsServerOnline(true);
         const d = res.data;
         const rawPhoto = d.photo_url || d.photo || null;
-        const photo = isSafeImageUrl(rawPhoto) ? rawPhoto : null;
+        const photo = isSafeImageUrl(rawPhoto) ? resolveMediaUrl(rawPhoto) : null;
         const name = String(d.full_name || d.teacher_name || d.username || '').trim();
         const role = String(d.role || d.system_role || session.role || 'TEACHER').toUpperCase();
         const userId = Number(d.id || d.user_id || 0);
@@ -518,6 +519,23 @@ const AppContent: React.FC = () => {
       setIsCheckingServer(false);
     }
   }, []);
+
+  useEffect(() => {
+    const handleBrowserOffline = () => setIsServerOnline(false);
+    const handleBrowserOnline = () => {
+      void retryConnection();
+    };
+    const handleServerHealthy = () => setIsServerOnline(true);
+
+    window.addEventListener('offline', handleBrowserOffline);
+    window.addEventListener('online', handleBrowserOnline);
+    window.addEventListener('attendsure:server-online', handleServerHealthy);
+    return () => {
+      window.removeEventListener('offline', handleBrowserOffline);
+      window.removeEventListener('online', handleBrowserOnline);
+      window.removeEventListener('attendsure:server-online', handleServerHealthy);
+    };
+  }, [retryConnection]);
 
   // Unlock Web Audio API on first user click or keypress so scheduled alarms ring reliably
   useEffect(() => {
@@ -965,7 +983,7 @@ const AppContent: React.FC = () => {
                 <Suspense fallback={<SubtleSkeletonFallback />}>{renderTab()}</Suspense>
               </ErrorBoundary>
 
-              {!isServerOnline && (
+              {!isServerOnline && activeTab !== 'classroom-scanner' && (
                 <div
                   onClick={retryConnection}
                   style={{

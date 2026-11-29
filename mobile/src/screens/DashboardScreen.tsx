@@ -184,6 +184,9 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
 
   const isMounted = useRef<boolean>(true);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const dynamicFetchInFlightRef = useRef<boolean>(false);
+  const lastDynamicFetchAtRef = useRef<number>(0);
+  const lastOfflineFlushAtRef = useRef<number>(0);
   const syncNowRef = useRef(syncNow);
   syncNowRef.current = syncNow;
   const offlineCountRef = useRef<number>(offlineCount);
@@ -445,92 +448,114 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
   }, []);
 
   // Poll only live attendance & DTR summaries (campus overview comes from TeacherDutyLocationContext)
-  const loadAllDynamicData = useCallback(async () => {
+  const loadAllDynamicData = useCallback(async (force = false) => {
+    const startedAt = Date.now();
+    if (!force) {
+      if (dynamicFetchInFlightRef.current) return;
+      if (lastDynamicFetchAtRef.current > 0 && startedAt - lastDynamicFetchAtRef.current < 2500) {
+        return;
+      }
+    }
+
+    dynamicFetchInFlightRef.current = true;
+    lastDynamicFetchAtRef.current = startedAt;
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
     const now = new Date();
 
-    const [classListRes, dtrRes] = await Promise.allSettled([
-      allowClassViews
-        ? apiClient.get(ENDPOINTS.ATTENDANCE_CLASSES, { signal: controller.signal, timeout: 6000 })
-        : Promise.resolve({ data: [] }),
-      apiClient.get(ENDPOINTS.EMPLOYEE_DTR, {
-        params: { month: now.getMonth() + 1, year: now.getFullYear() },
-        signal: controller.signal,
-        timeout: 6000,
-      }),
-    ]);
+    try {
+      const [classListRes, dtrRes] = await Promise.allSettled([
+        allowClassViews
+          ? apiClient.get(ENDPOINTS.ATTENDANCE_CLASSES, { signal: controller.signal, timeout: 6000 })
+          : Promise.resolve({ data: [] }),
+        apiClient.get(ENDPOINTS.EMPLOYEE_DTR, {
+          params: { month: now.getMonth() + 1, year: now.getFullYear() },
+          signal: controller.signal,
+          timeout: 6000,
+        }),
+      ]);
 
-    if (!isMounted.current || controller.signal.aborted) return;
+      if (!isMounted.current || controller.signal.aborted) return;
 
-    let anySuccess = false;
+      let anySuccess = false;
 
-    if (classListRes.status === 'fulfilled' && classListRes.value?.data) {
-      anySuccess = true;
-      const rawPayload = classListRes.value.data;
-      const rawList = Array.isArray(rawPayload)
-        ? rawPayload
-        : Array.isArray(rawPayload?.results)
-        ? rawPayload.results
-        : [];
-      const normalized = normalizeClasses(rawList);
-      setSections(normalized);
-      AsyncStorage.setItem('attendsure_cached_sections', JSON.stringify(normalized)).catch(
-        () => {}
-      );
-      if (rawList.length > 0) {
-        const offlinePeriods = rawList
-          .filter((item: any) => item && item.subject_code !== 'ADV' && Number(item.schedule_id || item.id) > 0)
-          .map((item: any) => ({
-            schedule_id: Number(item.schedule_id || item.id),
-            section_id: Number(item.section_id || 0),
-            section_name: String(item.section_name || item.name || 'Section'),
-            subject_code: String(item.subject_code || 'CLASS'),
-            subject_title: String(item.subject_title || item.subject_name || 'Class'),
-            time_display: String(item.time_display || ''),
-            day_of_week: String(item.day_of_week || 'ALL_WEEKDAYS'),
-            students: Array.isArray(item.students)
-              ? item.students.map((st: any) => ({
-                  student_id: Number(st.student_id || st.id || 0),
-                  lrn: String(st.lrn || ''),
-                  full_name: String(st.full_name || st.name || 'Student'),
-                  photo_url: st.photo_url ?? null,
-                  qr_token: st.qr_token ? String(st.qr_token) : undefined,
-                  qr_payload: st.qr_payload ? String(st.qr_payload) : undefined,
-                }))
-              : [],
-          }));
-        if (offlinePeriods.length > 0) {
-          void cacheMobileClassLists(offlinePeriods);
+      if (classListRes.status === 'fulfilled' && classListRes.value?.data) {
+        anySuccess = true;
+        const rawPayload = classListRes.value.data;
+        const rawList = Array.isArray(rawPayload)
+          ? rawPayload
+          : Array.isArray(rawPayload?.results)
+          ? rawPayload.results
+          : [];
+        const normalized = normalizeClasses(rawList);
+        setSections(normalized);
+        AsyncStorage.setItem('attendsure_cached_sections', JSON.stringify(normalized)).catch(
+          () => {}
+        );
+        if (rawList.length > 0) {
+          const offlinePeriods = rawList
+            .filter((item: any) => item && item.subject_code !== 'ADV' && Number(item.schedule_id || item.id) > 0)
+            .map((item: any) => ({
+              schedule_id: Number(item.schedule_id || item.id),
+              section_id: Number(item.section_id || 0),
+              section_name: String(item.section_name || item.name || 'Section'),
+              subject_code: String(item.subject_code || 'CLASS'),
+              subject_title: String(item.subject_title || item.subject_name || 'Class'),
+              time_display: String(item.time_display || ''),
+              day_of_week: String(item.day_of_week || 'ALL_WEEKDAYS'),
+              students: Array.isArray(item.students)
+                ? item.students.map((st: any) => ({
+                    student_id: Number(st.student_id || st.id || 0),
+                    lrn: String(st.lrn || ''),
+                    full_name: String(st.full_name || st.name || 'Student'),
+                    photo_url: st.photo_url ?? null,
+                    qr_token: st.qr_token ? String(st.qr_token) : undefined,
+                    qr_payload: st.qr_payload ? String(st.qr_payload) : undefined,
+                  }))
+                : [],
+            }));
+          if (offlinePeriods.length > 0) {
+            void cacheMobileClassLists(offlinePeriods);
+          }
         }
       }
+
+      if (dtrRes.status === 'fulfilled' && dtrRes.value?.data) {
+        anySuccess = true;
+        setDtrData(dtrRes.value.data);
+        AsyncStorage.setItem('attendsure_cached_dtr', JSON.stringify(dtrRes.value.data)).catch(
+          () => {}
+        );
+      }
+
+      setApiReachable(anySuccess);
+      await refreshCounts();
+      if (!isMounted.current || controller.signal.aborted) return;
+
+      const finishNow = Date.now();
+      if (
+        anySuccess &&
+        offlineCountRef.current > 0 &&
+        finishNow - lastOfflineFlushAtRef.current >= 15000
+      ) {
+        lastOfflineFlushAtRef.current = finishNow;
+        void flushOfflineRecords();
+      }
+
+      setLastSyncTime(format12HourTime(new Date()));
+    } finally {
+      if (abortControllerRef.current === controller) {
+        dynamicFetchInFlightRef.current = false;
+      }
     }
-
-    if (dtrRes.status === 'fulfilled' && dtrRes.value?.data) {
-      anySuccess = true;
-      setDtrData(dtrRes.value.data);
-      AsyncStorage.setItem('attendsure_cached_dtr', JSON.stringify(dtrRes.value.data)).catch(
-        () => {}
-      );
-    }
-
-    setApiReachable(anySuccess);
-    await refreshCounts();
-    if (!isMounted.current || controller.signal.aborted) return;
-
-    if (anySuccess && offlineCountRef.current > 0) {
-      void flushOfflineRecords();
-    }
-
-    setLastSyncTime(format12HourTime(new Date()));
   }, [flushOfflineRecords, allowClassViews, refreshCounts]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     await Promise.allSettled([
-      loadAllDynamicData(),
+      loadAllDynamicData(true),
       loadStaticSchoolData(),
       flushOfflineRecords(),
       refreshUser(),

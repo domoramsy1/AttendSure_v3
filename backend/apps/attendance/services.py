@@ -19,6 +19,7 @@ from apps.campus.selectors import get_active_campus_coords
 from apps.school.models import ClassPeriod, SchoolHoliday, Subject, period_runs_on_weekday
 from apps.school.selectors import format_section_label
 from apps.students.models import ACTIVE_ENROLLMENT_STATUSES, Enrollment, Student
+from common.cache_utils import bump_cache_version
 from common.exceptions import AppError
 from common.gps import verify_campus_gps
 from common.media import build_media_url
@@ -35,6 +36,7 @@ def _invalidate_live_attendance_caches(user_id: int | None = None, adviser_user_
     if adviser_user_id:
         keys.append(f"dashboard:teacher:{adviser_user_id}")
     cache.delete_many(keys)
+    bump_cache_version("attendance")
 
 
 def determine_arrival_status(period: ClassPeriod | None, scanned_at, grace_minutes: int = 15) -> str:
@@ -784,6 +786,7 @@ def sync_offline_qr_scans(*, user, raw_scans: list[dict]) -> dict:
     cache_keys = ["dashboard:leader", f"dashboard:teacher:{user.id}", "reports:system_status"]
     cache_keys.extend(f"dashboard:teacher:{uid}" for uid in adviser_user_ids)
     cache.delete_many(cache_keys)
+    bump_cache_version("attendance")
 
     final_results = [r for r in results if r is not None]
     rejected_count = sum(1 for r in final_results if r["status"] == "rejected")

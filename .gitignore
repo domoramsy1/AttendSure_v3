@@ -1,4 +1,4 @@
-﻿# ==============================================================================
+# ==============================================================================
 # 1. ENVIRONMENT VARIABLES & SENSITIVE CREDENTIALS (CYBERSECURITY)
 # ==============================================================================
 .env
@@ -78,6 +78,10 @@ node_modules/
 dist/
 dist-ssr/
 build/
+!web/build/
+!web/build/icon.png
+release/
+web/release/
 .expo/
 .expo-shared/
 web-build/

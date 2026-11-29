@@ -7,7 +7,7 @@
  */
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-import apiClient, { peekApiCache } from '../api/client';
+import apiClient, { peekApiCache, resolveMediaUrl } from '../api/client';
 import { API_ROUTES } from '../api/routes';
 import { isSafeImageUrl } from '../theme/tokens';
 
@@ -83,7 +83,8 @@ const pickNonEmpty = (primary: unknown, fallback: string, maxLen = 180): string 
 
 const safeLogo = (val: unknown): string | null => {
   const str = typeof val === 'string' ? val.trim() : '';
-  return str && isSafeImageUrl(str) ? str : null;
+  if (!str || !isSafeImageUrl(str)) return null;
+  return resolveMediaUrl(str);
 };
 
 const normalizeSchoolPayload = (

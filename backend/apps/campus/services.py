@@ -21,6 +21,7 @@ from apps.attendance.models import ExitPass
 from apps.campus.gps_jump_guard import check_ping_against_last_record
 from apps.school.models import SchoolHoliday, SchoolSettings
 from common.audit import record_audit_log
+from common.cache_utils import bump_cache_version
 from common.device_crypto import (
     build_checkin_signing_message,
     compute_public_key_id,
@@ -121,6 +122,7 @@ def update_campus_boundary(
         school.save(update_fields=["campus_boundary", "updated_at"])
 
     cache.delete_many([ACTIVE_BOUNDARY_CACHE_KEY, "school:metadata:raw", "reports:system_status"])
+    bump_cache_version("campus", "school", "dtr")
 
     record_audit_log(
         request=request,
@@ -988,6 +990,7 @@ def record_teacher_gps_ping(
             )
 
     cache.delete_many(["dashboard:leader", f"dashboard:teacher:{user.id}", "reports:system_status"])
+    bump_cache_version("campus", "dtr")
 
     effective_clocked_in = False if do_checkout else (True if do_checkin else is_clocked_in)
     recorded_time_12h = format_time_12h(ping_local_dt, include_seconds=True)
@@ -1195,6 +1198,7 @@ def detect_silent_on_duty_teachers(
         cache_keys = ["dashboard:leader", "reports:system_status"]
         cache_keys.extend(f"dashboard:teacher:{uid}" for uid in affected_user_ids)
         cache.delete_many(cache_keys)
+        bump_cache_version("campus", "dtr")
 
     return {
         "ok": True,
@@ -1227,6 +1231,7 @@ def resolve_loafing_incident(
     if incident.teacher_id and incident.teacher and incident.teacher.user_id:
         cache_keys.append(f"dashboard:teacher:{incident.teacher.user_id}")
     cache.delete_many(cache_keys)
+    bump_cache_version("campus", "dtr")
 
     record_audit_log(
         request=request,

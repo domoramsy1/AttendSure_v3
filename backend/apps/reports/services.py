@@ -9,6 +9,7 @@ from apps.accounts.models import TeacherProfile
 from apps.accounts.selectors import resolve_teacher_for_user
 from apps.campus.models import LoafingIncident, MonthlyTimeRecord
 from common.audit import record_audit_log
+from common.cache_utils import bump_cache_version
 from common.exceptions import AppError
 from common.permissions import get_user_role, is_school_leader
 from common.time_utils import local_day_bounds
@@ -71,6 +72,7 @@ def process_monthly_dtr_action(
         dtr.is_submitted = True
         dtr.submitted_at = timezone.now()
         dtr.save()
+        bump_cache_version("dtr")
 
         record_audit_log(
             request=request,
@@ -110,6 +112,7 @@ def process_monthly_dtr_action(
         dtr.approved_by = user
         dtr.dept_head_approved_at = timezone.now()
         dtr.save()
+        bump_cache_version("dtr")
 
         record_audit_log(
             request=request,
@@ -157,6 +160,7 @@ def process_monthly_dtr_action(
             resolved_at=timezone.now(),
             reviewed_by=user,
         )
+        bump_cache_version("dtr", "campus")
 
         record_audit_log(
             request=request,

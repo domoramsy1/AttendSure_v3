@@ -13,6 +13,7 @@ from apps.accounts.selectors import (
 from apps.school.models import ClassPeriod, SchoolHoliday, Section, period_runs_on_weekday
 from apps.school.selectors import format_section_label
 from apps.students.models import ACTIVE_ENROLLMENT_STATUSES, Enrollment
+from common.cache_utils import get_cache_version, get_or_compute_cached, request_cache_host
 from common.media import build_media_url
 from common.permissions import is_school_leader
 from common.qr_signer import sign_student_qr
@@ -27,6 +28,7 @@ def format_class_list_items(
     daily_logs=None,
     period_id=None,
     period_record_ids=None,
+    student_meta_cache: dict[int, tuple[str | None, str]] | None = None,
 ) -> list[dict]:
     period_logs = period_logs or {}
     daily_logs = daily_logs or {}
@@ -34,6 +36,13 @@ def format_class_list_items(
     items = []
     for enr in enrollments:
         st = enr.student
+        if student_meta_cache is not None and st.id in student_meta_cache:
+            photo_url, qr_payload = student_meta_cache[st.id]
+        else:
+            photo_url = build_media_url(st.photo, request)
+            qr_payload = sign_student_qr(st.lrn, st.qr_token)
+            if student_meta_cache is not None:
+                student_meta_cache[st.id] = (photo_url, qr_payload)
         items.append(
             {
                 "id": st.id,
@@ -44,7 +53,7 @@ def format_class_list_items(
                 "name": st.full_name,
                 "gender": st.gender,
                 "sex": st.gender,
-                "photo_url": build_media_url(st.photo, request),
+                "photo_url": photo_url,
                 "attendance_status": (
                     (period_logs.get((period_id, enr.id)) if period_id else period_logs.get(enr.id))
                     or daily_logs.get(enr.id)
@@ -57,13 +66,13 @@ def format_class_list_items(
                 ),
                 "guardian_contact": st.guardian_contact,
                 "qr_token": st.qr_token,
-                "qr_payload": sign_student_qr(st.lrn, st.qr_token),
+                "qr_payload": qr_payload,
             }
         )
     return items
 
 
-def get_assigned_classes_with_class_lists(
+def _compute_assigned_classes_with_class_lists(
     *,
     user,
     view_all: bool = False,
@@ -183,6 +192,7 @@ def get_assigned_classes_with_class_lists(
     )
 
     results = []
+    student_meta_cache: dict[int, tuple[str | None, str]] = {}
     for p in periods:
         if not p.section:
             continue
@@ -193,6 +203,7 @@ def get_assigned_classes_with_class_lists(
             daily_logs=daily_logs,
             period_id=p.id,
             period_record_ids=period_record_ids,
+            student_meta_cache=student_meta_cache,
         )
         start_s = str(p.start_time)[:5] if p.start_time else ""
         end_s = str(p.end_time)[:5] if p.end_time else ""
@@ -220,7 +231,10 @@ def get_assigned_classes_with_class_lists(
 
     for sec in extra_sections:
         class_list = format_class_list_items(
-            enr_by_sec.get(sec.id, []), request=request, daily_logs=daily_logs
+            enr_by_sec.get(sec.id, []),
+            request=request,
+            daily_logs=daily_logs,
+            student_meta_cache=student_meta_cache,
         )
         results.append(
             {
@@ -245,6 +259,33 @@ def get_assigned_classes_with_class_lists(
         )
 
     return results
+
+
+def get_assigned_classes_with_class_lists(
+    *,
+    user,
+    view_all: bool = False,
+    include_students: bool = True,
+    request=None,
+) -> list[dict]:
+    today = timezone.localdate()
+    ver_att = get_cache_version("attendance")
+    ver_school = get_cache_version("school")
+    host_key = request_cache_host(request)
+    cache_key = (
+        f"att:classes:v{ver_att}:s{ver_school}:u{getattr(user, 'id', 0)}"
+        f":all{int(view_all)}:inc{int(include_students)}:{today}:{host_key}"
+    )
+    return get_or_compute_cached(
+        cache_key,
+        lambda: _compute_assigned_classes_with_class_lists(
+            user=user,
+            view_all=view_all,
+            include_students=include_students,
+            request=request,
+        ),
+        timeout=15,
+    )
 
 
 def get_section_class_list(*, user, section_id: int | None = None, request=None) -> list[dict]:

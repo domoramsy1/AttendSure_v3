@@ -101,6 +101,14 @@ def save_base64_logo_to_disk(raw_value: str) -> str | None:
     return None
 
 
+def _ensure_https_for_tunnel_host(url: str | None) -> str | None:
+    if not url:
+        return None
+    if url.startswith("http://") and (".ts.net/" in url or ".trycloudflare.com/" in url):
+        return "https://" + url[len("http://") :]
+    return url
+
+
 def build_media_url(photo_field, request=None) -> str | None:
     if not photo_field:
         return None
@@ -112,15 +120,18 @@ def build_media_url(photo_field, request=None) -> str | None:
             disk_rel = save_base64_logo_to_disk(clean)
             if not disk_rel:
                 return None
-            return request.build_absolute_uri(disk_rel) if request else disk_rel
+            built = request.build_absolute_uri(disk_rel) if request else disk_rel
+            return _ensure_https_for_tunnel_host(built)
         if clean.startswith(("http://", "https://")):
-            return clean
+            return _ensure_https_for_tunnel_host(clean)
         rel = clean if clean.startswith("/") else f"/{clean}"
-        return request.build_absolute_uri(rel) if request else rel
+        built = request.build_absolute_uri(rel) if request else rel
+        return _ensure_https_for_tunnel_host(built)
 
     if hasattr(photo_field, "url"):
         try:
-            return request.build_absolute_uri(photo_field.url) if request else photo_field.url
+            built = request.build_absolute_uri(photo_field.url) if request else photo_field.url
+            return _ensure_https_for_tunnel_host(built)
         except ValueError:
             return None
     return None
