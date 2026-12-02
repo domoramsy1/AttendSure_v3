@@ -111,21 +111,13 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenManual,
   onStartTour,
 }) => {
-  const themeCtx = useTheme();
-  const { mode, tokens, brand, fonts, ui } = themeCtx;
+  const { mode, setThemeMode, tokens, brand, fonts, ui } = useTheme();
 
   const handleToggleTheme = useCallback(() => {
-    const rawTheme = themeCtx as unknown as Record<string, unknown>;
-    if (typeof rawTheme.toggleTheme === 'function') {
-      (rawTheme.toggleTheme as () => void)();
-    } else if (typeof rawTheme.toggleMode === 'function') {
-      (rawTheme.toggleMode as () => void)();
-    } else if (typeof rawTheme.setMode === 'function') {
-      const nextMode: 'light' | 'dark' | 'high-contrast' =
-        mode === 'light' ? 'dark' : mode === 'dark' ? 'high-contrast' : 'light';
-      (rawTheme.setMode as (next: 'light' | 'dark' | 'high-contrast') => void)(nextMode);
-    }
-  }, [themeCtx, mode]);
+    const nextMode: 'light' | 'dark' | 'high-contrast' =
+      mode === 'light' ? 'dark' : mode === 'dark' ? 'high-contrast' : 'light';
+    setThemeMode(nextMode);
+  }, [mode, setThemeMode]);
 
   const themeToggleInfo = useMemo(() => {
     if (mode === 'dark') {

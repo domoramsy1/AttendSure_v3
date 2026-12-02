@@ -77,7 +77,10 @@ export const resolveBaseUrl = (): string => {
 
   if (typeof window !== 'undefined') {
     const { protocol, hostname, port } = window.location;
-    if (protocol === 'app:' || window.attendSureDesktop?.isDesktopApp) {
+    if (
+      protocol === 'app:' ||
+      (window.attendSureDesktop?.isDesktopApp && !isLocalOrLanHost(hostname))
+    ) {
       return PRODUCTION_DESKTOP_API_URL;
     }
     // Standard HTTP/HTTPS ports (80/443) are served behind Nginx reverse proxy on the same origin.

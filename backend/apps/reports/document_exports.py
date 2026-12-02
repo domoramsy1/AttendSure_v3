@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 from django.conf import settings
 from django.http import HttpResponse
+from django.utils import timezone
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -38,6 +39,7 @@ from reportlab.platypus import (
 )
 from xml.sax.saxutils import escape as xml_escape
 
+from common.time_utils import format_datetime_12h
 from .printables import sanitize_csv_cell
 
 SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -801,7 +803,7 @@ def build_bulk_academic_directory_pdf(payload: dict[str, Any], filter_summary: s
             "approved_by_name": school.get("principal_name", ""),
             "approved_by_title": school.get("principal_title", "School Principal"),
         },
-        "",
+        payload.get("generated_at") or format_datetime_12h(timezone.localtime()),
         f"TOTAL-{len(students)}",
         content_width,
     )

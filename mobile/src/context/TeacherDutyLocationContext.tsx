@@ -119,8 +119,8 @@ type HeartbeatServerReply = {
 
 const GEOFENCE_CACHE_KEY = 'attendsure_cached_geofence';
 const OVERVIEW_DEDUPE_MS = 2500;
-const LAST_KNOWN_MAX_AGE_MS = 25_000;
-const LAST_KNOWN_MAX_ACCURACY_METERS = 60;
+const LAST_KNOWN_MAX_AGE_MS = 60_000;
+const LAST_KNOWN_MAX_ACCURACY_METERS = 250;
 
 const TeacherDutyLocationContext = createContext<TeacherDutyLocationValue | undefined>(undefined);
 

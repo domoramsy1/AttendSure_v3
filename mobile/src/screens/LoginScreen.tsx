@@ -1,4 +1,4 @@
-// AttendSure Mobile - Clean Sign-In Screen
+// AttendSure Mobile - Sign-In Screen
 // File: D:\AttendSure_V3\mobile\src\screens\LoginScreen.tsx
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
@@ -10,6 +10,7 @@ import {
   ActivityIndicator,
   ScrollView,
   KeyboardAvoidingView,
+  Keyboard,
   Platform,
   StyleSheet,
 } from 'react-native';
@@ -25,17 +26,124 @@ import { AttendSureLogo } from '../branding/BrandLogos';
 import { cleanText, getFriendlyErrorMessage } from '../constants/theme';
 import { apiClient } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
-import { getServerBaseUrl } from '../services/configService';
+import { getServerBaseUrl, invalidateServerCache } from '../services/configService';
 import { isCanceledError, resolveMediaUrl, showNotice } from '../utils/helpers';
 
 const SCHOOL_CACHE_KEY = 'attendsure_cached_school_profile';
 const MAX_ATTEMPTS = 5;
 const LOCKOUT_MS = 30000;
+const BRANDING_TIMEOUT_MS = 8000;
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
 
 interface PublicSchoolBranding {
   school_name?: string;
   school_logo?: string | null;
   left_logo?: string | null;
+}
+
+interface SignInErrorShape {
+  isAxiosError?: boolean;
+  code?: string;
+  message?: string;
+  response?: {
+    status?: number;
+    data?: unknown;
+  };
+  config?: {
+    baseURL?: string;
+    url?: string;
+  };
+}
+
+function sanitizeBrandingData(raw: unknown): PublicSchoolBranding | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+
+  const record = raw as Record<string, unknown>;
+  const schoolName =
+    typeof record.school_name === 'string' ? cleanText(record.school_name, 120) : '';
+  const schoolLogo =
+    typeof record.school_logo === 'string'
+      ? record.school_logo.replace(CONTROL_CHARS_RE, '').trim()
+      : null;
+  const leftLogo =
+    typeof record.left_logo === 'string'
+      ? record.left_logo.replace(CONTROL_CHARS_RE, '').trim()
+      : null;
+
+  if (!schoolName && !schoolLogo && !leftLogo) {
+    return null;
+  }
+
+  return {
+    school_name: schoolName || undefined,
+    school_logo: schoolLogo || null,
+    left_logo: leftLogo || null,
+  };
+}
+
+function parseCachedBranding(rawJson: string | null): PublicSchoolBranding | null {
+  if (!rawJson) return null;
+  try {
+    return sanitizeBrandingData(JSON.parse(rawJson));
+  } catch {
+    return null;
+  }
+}
+
+function classifySignInError(err: unknown): {
+  kind: 'auth' | 'server' | 'timeout' | 'network' | 'client';
+  message: string;
+} {
+  const e = (err && typeof err === 'object' ? err : {}) as SignInErrorShape;
+  const status = e.response?.status;
+  const code = String(e.code || '').toUpperCase();
+  const rawMessage = String(e.message || '').toLowerCase();
+
+  if (typeof status === 'number') {
+    const isAuthRejection = status === 400 || status === 401 || status === 403;
+    return {
+      kind: isAuthRejection ? 'auth' : 'server',
+      message: getFriendlyErrorMessage(
+        err,
+        isAuthRejection
+          ? 'Incorrect username or password. Please try again.'
+          : 'The school server had a problem. Please try again shortly.'
+      ),
+    };
+  }
+
+  const isTimeout =
+    code === 'ECONNABORTED' ||
+    code === 'ETIMEDOUT' ||
+    rawMessage.includes('timeout');
+  if (isTimeout) {
+    return {
+      kind: 'timeout',
+      message:
+        'The school server took too long to reply. Check your internet signal and try again.',
+    };
+  }
+
+  const isNetworkDrop =
+    Boolean(e.isAxiosError) ||
+    code === 'ERR_NETWORK' ||
+    rawMessage.includes('network error') ||
+    rawMessage.includes('network request failed') ||
+    rawMessage.includes('failed to fetch');
+  if (isNetworkDrop) {
+    return {
+      kind: 'network',
+      message:
+        'Cannot reach the school server right now. Check your internet connection and try again.',
+    };
+  }
+
+  return {
+    kind: 'client',
+    message: getFriendlyErrorMessage(err, 'Unable to sign in right now. Please try again.'),
+  };
 }
 
 export const LoginScreen: React.FC = () => {
@@ -56,6 +164,7 @@ export const LoginScreen: React.FC = () => {
   const attemptsRef = useRef(0);
   const lockedUntilRef = useRef(0);
   const isMountedRef = useRef(true);
+  const isSubmittingRef = useRef(false);
   const brandingAbortRef = useRef<AbortController | null>(null);
 
   const loadSchoolBranding = useCallback(async () => {
@@ -63,28 +172,42 @@ export const LoginScreen: React.FC = () => {
     const controller = new AbortController();
     brandingAbortRef.current = controller;
 
-    try {
-      const cached = await AsyncStorage.getItem(SCHOOL_CACHE_KEY);
-      if (cached && isMountedRef.current && !controller.signal.aborted) {
-        setSchool(JSON.parse(cached));
-      }
+    // Paint cached real school data right away without blocking live server fetch
+    const cacheTask = AsyncStorage.getItem(SCHOOL_CACHE_KEY)
+      .then((cachedRaw) => {
+        if (!cachedRaw || !isMountedRef.current || controller.signal.aborted) return;
+        const parsed = parseCachedBranding(cachedRaw);
+        if (parsed) {
+          setSchool((prev) => prev ?? parsed);
+        } else {
+          AsyncStorage.removeItem(SCHOOL_CACHE_KEY).catch(() => {});
+        }
+      })
+      .catch(() => {});
 
+    try {
       const activeBase = await getServerBaseUrl();
       if (!isMountedRef.current || controller.signal.aborted) return;
       setServerBase(activeBase);
       setLogoError(false);
 
       const res = await apiClient.get<PublicSchoolBranding>(ENDPOINTS.PUBLIC_BRANDING, {
-        timeout: 3500,
+        timeout: BRANDING_TIMEOUT_MS,
         signal: controller.signal,
       });
-      if (isMountedRef.current && !controller.signal.aborted && res.data) {
-        setSchool(res.data);
+
+      if (!isMountedRef.current || controller.signal.aborted) return;
+
+      const freshBranding = sanitizeBrandingData(res.data);
+      if (freshBranding) {
+        setSchool(freshBranding);
         setLogoError(false);
-        AsyncStorage.setItem(SCHOOL_CACHE_KEY, JSON.stringify(res.data)).catch(() => {});
+        AsyncStorage.setItem(SCHOOL_CACHE_KEY, JSON.stringify(freshBranding)).catch(() => {});
       }
     } catch (err: unknown) {
       if (isCanceledError(err)) return;
+    } finally {
+      void cacheTask;
     }
   }, []);
 
@@ -98,36 +221,66 @@ export const LoginScreen: React.FC = () => {
   }, [loadSchoolBranding]);
 
   const handleSignIn = async () => {
-    if (Date.now() < lockedUntilRef.current) {
-      const waitSec = Math.ceil((lockedUntilRef.current - Date.now()) / 1000);
+    if (isSubmittingRef.current) return;
+
+    const now = Date.now();
+    if (now < lockedUntilRef.current) {
+      const waitSec = Math.ceil((lockedUntilRef.current - now) / 1000);
       return showNotice(
         'Please Wait',
-        `Too many unsuccessful tries. Wait ${waitSec} seconds before trying again.`
+        `Too many wrong sign-in tries. Wait ${waitSec} seconds before trying again.`
       );
     }
 
     const userClean = cleanText(username, 150);
-    const passClean = password.replace(/[\r\n\t]/g, '').trim();
+    const passClean = password.replace(CONTROL_CHARS_RE, '').trim();
 
     if (!userClean || !passClean) {
-      return showNotice('Missing Information', 'Please enter your username and password.');
+      return showNotice('Missing Details', 'Please enter your username and password.');
     }
 
+    Keyboard.dismiss();
+    isSubmittingRef.current = true;
     setLoading(true);
+
     try {
       await login(userClean, passClean);
       attemptsRef.current = 0;
-    } catch (err: unknown) {
-      attemptsRef.current += 1;
-      if (attemptsRef.current >= MAX_ATTEMPTS) {
-        lockedUntilRef.current = Date.now() + LOCKOUT_MS;
+      lockedUntilRef.current = 0;
+      if (isMountedRef.current) {
+        // Clear plaintext password from component state immediately after sign-in
+        setPassword('');
+        setShowPassword(false);
       }
-      const anyErr = err as { response?: unknown };
-      const msg = !anyErr?.response
-        ? 'Cannot reach the school server. Check your internet connection and try again.'
-        : getFriendlyErrorMessage(err, 'Incorrect username or password. Please try again.');
-      showNotice('Sign In Failed', msg);
+    } catch (err: unknown) {
+      const classified = classifySignInError(err);
+
+      if (__DEV__) {
+        const debugErr = (err && typeof err === 'object' ? err : {}) as SignInErrorShape;
+        console.warn('[LoginScreen] Sign-in failed:', {
+          kind: classified.kind,
+          code: debugErr.code,
+          status: debugErr.response?.status,
+          baseURL: debugErr.config?.baseURL,
+          url: debugErr.config?.url,
+          message: debugErr.message,
+        });
+      }
+
+      if (classified.kind === 'auth') {
+        attemptsRef.current += 1;
+        if (attemptsRef.current >= MAX_ATTEMPTS) {
+          lockedUntilRef.current = Date.now() + LOCKOUT_MS;
+          attemptsRef.current = 0;
+        }
+      } else if (classified.kind === 'network' || classified.kind === 'timeout') {
+        // Clear stale server cache so the next try checks the live address again
+        invalidateServerCache();
+      }
+
+      showNotice('Sign In Failed', classified.message);
     } finally {
+      isSubmittingRef.current = false;
       if (isMountedRef.current) {
         setLoading(false);
       }
@@ -150,7 +303,7 @@ export const LoginScreen: React.FC = () => {
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* Clean Brand Header */}
+          {/* School Brand Header */}
           <View style={styles.brandBlock}>
             <View
               style={[
@@ -167,6 +320,7 @@ export const LoginScreen: React.FC = () => {
                   source={{ uri: safeLogoUrl }}
                   style={styles.schoolLogo}
                   contentFit="contain"
+                  cachePolicy="memory-disk"
                   onError={() => setLogoError(true)}
                 />
               ) : (
@@ -176,7 +330,7 @@ export const LoginScreen: React.FC = () => {
             <Text style={[styles.brandName, { color: palette.textPrimary }]}>{brandName}</Text>
           </View>
 
-          {/* Clean Sign-In Card */}
+          {/* Sign-In Form Card */}
           <View
             style={[
               styles.formCard,
@@ -214,6 +368,10 @@ export const LoginScreen: React.FC = () => {
                 onBlur={() => setFocusedField((prev) => (prev === 'username' ? null : prev))}
                 autoCapitalize="none"
                 autoCorrect={false}
+                spellCheck={false}
+                autoComplete="username"
+                textContentType="username"
+                editable={!loading}
                 maxLength={150}
                 returnKeyType="next"
                 onSubmitEditing={() => passwordRef.current?.focus()}
@@ -250,12 +408,18 @@ export const LoginScreen: React.FC = () => {
                 onBlur={() => setFocusedField((prev) => (prev === 'password' ? null : prev))}
                 secureTextEntry={!showPassword}
                 autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                autoComplete="password"
+                textContentType="password"
+                editable={!loading}
                 maxLength={128}
                 returnKeyType="go"
                 onSubmitEditing={() => void handleSignIn()}
               />
               <TouchableOpacity
                 onPress={() => setShowPassword((prev) => !prev)}
+                disabled={loading}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
               >

@@ -421,6 +421,14 @@ class _PassthroughCsvRenderer(renderers.BaseRenderer):
         return data if isinstance(data, (bytes, str)) else str(data)
 
 
+class _PassthroughHtmlRenderer(renderers.BaseRenderer):
+    media_type = "text/html"
+    format = "html"
+
+    def render(self, data, accepted_media_type=None, renderer_context=None):
+        return data if isinstance(data, (bytes, str)) else str(data)
+
+
 class PrintPackView(APIView):
     """
     Downloadable & printable pack generator for Class Schedules, Class Lists,
@@ -429,7 +437,11 @@ class PrintPackView(APIView):
     """
 
     permission_classes = [IsTeacherOrLeader]
-    renderer_classes = [renderers.JSONRenderer, _PassthroughCsvRenderer]
+    renderer_classes = [
+        renderers.JSONRenderer,
+        _PassthroughCsvRenderer,
+        _PassthroughHtmlRenderer,
+    ]
 
     def _handle(self, request, params):
         payload = build_print_pack_payload(request=request, params=params)

@@ -441,18 +441,24 @@ def get_campus_audit_history(*, user, request=None) -> dict:
             if parsed_from is not None:
                 from_start, _ = local_day_bounds(parsed_from)
                 pings_qs = pings_qs.filter(recorded_at__gte=from_start)
+                incidents_qs = incidents_qs.filter(detected_at__gte=from_start)
             else:
                 pings_qs = pings_qs.none()
+                incidents_qs = incidents_qs.none()
         if date_to:
             parsed_to = parse_local_date(date_to)
             if parsed_to is not None:
                 _, to_end = local_day_bounds(parsed_to)
                 pings_qs = pings_qs.filter(recorded_at__lt=to_end)
+                incidents_qs = incidents_qs.filter(detected_at__lt=to_end)
             else:
                 pings_qs = pings_qs.none()
+                incidents_qs = incidents_qs.none()
         teacher_id = request.query_params.get("teacher_id")
         if teacher_id and str(teacher_id).isdigit():
-            pings_qs = pings_qs.filter(teacher_id=int(teacher_id))
+            parsed_teacher_id = int(teacher_id)
+            pings_qs = pings_qs.filter(teacher_id=parsed_teacher_id)
+            incidents_qs = incidents_qs.filter(teacher_id=parsed_teacher_id)
         st_filter = str(request.query_params.get("status") or "").upper()
         if st_filter == "INSIDE":
             pings_qs = pings_qs.filter(zone_status="INSIDE")

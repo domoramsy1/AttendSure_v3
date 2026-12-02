@@ -130,7 +130,7 @@ export const OfflineSyncProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const qrRes = await syncOfflineQrScans();
 
         // 2. Flush any remaining general actions / GPS pings in background without blocking QR sync UI
-        void syncOfflineQueue().catch(() => {});
+        void syncOfflineQueue({ skipQrSync: true }).catch(() => {});
 
         await refreshCounts();
 

@@ -6,7 +6,7 @@
  * File: web/src/components/modals/academic/SimpleLookupCrudForm.tsx
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import apiClient from '../../../api/client';
 import { API_ROUTES, extractApiError } from '../../../api/routes';
 import { useTheme } from '../../../context/ThemeContext';
@@ -75,6 +75,13 @@ export const SimpleLookupCrudForm: React.FC<SimpleLookupCrudFormProps> = ({
   const { tokens, brand } = useTheme();
   const [simpleForm, setSimpleForm] = useState(EMPTY_SIMPLE_FORM);
   const [submitting, setSubmitting] = useState(false);
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
+
+  useEffect(() => {
+    setSimpleForm(EMPTY_SIMPLE_FORM);
+    onStatusRef.current(null, null);
+  }, [activeSubTab]);
 
   const checkFieldType = activeSubTab === 'SUBJECTS' ? 'subject_code' : 'room_name';
   const checkValue =

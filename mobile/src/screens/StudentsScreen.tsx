@@ -108,6 +108,7 @@ export const StudentsScreen: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [selectedSectionFilter, setSelectedSectionFilter] = useState<number | 'ALL'>('ALL');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
 
@@ -148,6 +149,15 @@ export const StudentsScreen: React.FC = () => {
   });
 
   const isMounted = useRef(true);
+  const hasLoadedRef = useRef(false);
+  const studentsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchQuery.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
   const advisedSectionIds = useMemo(() => {
     const tid = Number(user?.teacher_id || 0);
@@ -160,48 +170,69 @@ export const StudentsScreen: React.FC = () => {
   const allowCreate = canManageStudents(user, advisedSectionIds);
   const allowDelete = canDeleteStudents(user);
 
-  const loadData = useCallback(async (silent = false) => {
-    if (!silent && isMounted.current) setLoading(true);
-    try {
-      const [stuRes, secRes, base] = await Promise.allSettled([
-        apiClient.get(ENDPOINTS.STUDENTS, { params: { page_size: 250 } }),
-        apiClient.get(ENDPOINTS.SECTIONS, { params: { page_size: 200 } }),
-        getServerBaseUrl(),
-      ]);
+  const loadData = useCallback(
+    async (silent = false) => {
+      studentsAbortRef.current?.abort();
+      const controller = new AbortController();
+      studentsAbortRef.current = controller;
 
-      if (!isMounted.current) return;
+      if (!silent && isMounted.current) setLoading(true);
+      try {
+        const studentParams: Record<string, string | number> = { page_size: 250 };
+        const trimmedSearch = debouncedSearch.trim();
+        if (trimmedSearch) {
+          studentParams.search = trimmedSearch;
+        }
 
-      if (base.status === 'fulfilled' && base.value) {
-        setServerBase(base.value);
-      }
+        const [stuRes, secRes, base] = await Promise.allSettled([
+          apiClient.get(ENDPOINTS.STUDENTS, { params: studentParams, signal: controller.signal }),
+          apiClient.get(ENDPOINTS.SECTIONS, {
+            params: { page_size: 200 },
+            signal: controller.signal,
+          }),
+          getServerBaseUrl(),
+        ]);
 
-      if (stuRes.status === 'fulfilled' && stuRes.value?.data) {
-        const raw = stuRes.value.data;
-        const list = Array.isArray(raw) ? raw : Array.isArray(raw.results) ? raw.results : [];
-        setStudents(list);
-      }
+        if (!isMounted.current || controller.signal.aborted) return;
 
-      if (secRes.status === 'fulfilled' && secRes.value?.data) {
-        const raw = secRes.value.data;
-        const list = Array.isArray(raw) ? raw : Array.isArray(raw.results) ? raw.results : [];
-        setSections(list);
+        if (base.status === 'fulfilled' && base.value) {
+          setServerBase(base.value);
+        }
+
+        if (stuRes.status === 'fulfilled' && stuRes.value?.data) {
+          const raw = stuRes.value.data;
+          const list = Array.isArray(raw) ? raw : Array.isArray(raw.results) ? raw.results : [];
+          setStudents(list);
+        }
+
+        if (secRes.status === 'fulfilled' && secRes.value?.data) {
+          const raw = secRes.value.data;
+          const list = Array.isArray(raw) ? raw : Array.isArray(raw.results) ? raw.results : [];
+          setSections(list);
+        }
+        hasLoadedRef.current = true;
+      } catch {
+        // Keep existing list offline
+      } finally {
+        if (isMounted.current && studentsAbortRef.current === controller) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
-    } catch {
-      // Keep existing list offline
-    } finally {
-      if (isMounted.current) {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    }
-  }, []);
+    },
+    [debouncedSearch]
+  );
 
   useEffect(() => {
     isMounted.current = true;
-    void loadData(false);
     return () => {
       isMounted.current = false;
+      studentsAbortRef.current?.abort();
     };
+  }, []);
+
+  useEffect(() => {
+    void loadData(hasLoadedRef.current);
   }, [loadData]);
 
   // Live LRN uniqueness check

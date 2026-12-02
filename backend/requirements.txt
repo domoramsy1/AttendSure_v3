@@ -16,3 +16,4 @@ PyJWT==2.15.1
 cryptography==50.0.2
 tzdata==2026.4
 reportlab==5.1.0
+openpyxl==3.1.5

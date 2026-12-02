@@ -745,6 +745,191 @@ class CampusSecurityHardeningTests(APITestCase):
         self.assertFalse(_resolve_use_redis_cache(None, "", is_testing=False))
         self.assertFalse(_resolve_use_redis_cache("True", "redis://redis:6379/0", is_testing=True))
 
+    def test_failed_biometric_or_outside_campus_checkin_does_not_bind_device(self):
+        self.client.force_authenticate(user=self.teacher_user)
+        self.assertIsNone(self.teacher.bound_device_id)
+
+        # 1. Forged biometric signature must NOT bind the phone
+        forged_res = self.client.post(
+            "/api/v1/campus/check-in/",
+            self._checkin_payload(
+                device_id="UNBOUND-PHONE-BAD-SIG",
+                biometric_signature="ff" * 64,
+            ),
+            format="json",
+        )
+        self.assertEqual(forged_res.status_code, 403, forged_res.data)
+        self.assertEqual(forged_res.data["error_code"], "BIOMETRIC_SIGNATURE_INVALID")
+        self.teacher.refresh_from_db()
+        self.assertIsNone(self.teacher.bound_device_id)
+
+        # 2. Outside-campus check-in must NOT bind the phone
+        outside_res = self.client.post(
+            "/api/v1/campus/check-in/",
+            self._checkin_payload(
+                device_id="UNBOUND-PHONE-OUTSIDE",
+                latitude=8.4950,
+                longitude=124.6567,
+            ),
+            format="json",
+        )
+        self.assertEqual(outside_res.status_code, 403, outside_res.data)
+        self.assertEqual(outside_res.data["error_code"], "OUTSIDE_CAMPUS")
+        self.teacher.refresh_from_db()
+        self.assertIsNone(self.teacher.bound_device_id)
+
+        # 3. Valid inside-campus check-in binds the phone cleanly
+        valid_res = self.client.post(
+            "/api/v1/campus/check-in/",
+            self._checkin_payload(device_id="UNBOUND-PHONE-VALID"),
+            format="json",
+        )
+        self.assertEqual(valid_res.status_code, 201, valid_res.data)
+        self.teacher.refresh_from_db()
+        self.assertEqual(self.teacher.bound_device_id, "UNBOUND-PHONE-VALID")
+
+    def test_midday_timeout_am_and_timein_pm_keeps_teacher_on_duty_and_preserves_morning_time_in(self):
+        cache.clear()
+        self.boundary.duty_start_time = time(7, 30)
+        self.boundary.duty_end_time = time(17, 0)
+        self.boundary.loafing_grace_minutes = 10
+        self.boundary.save()
+
+        tz = timezone.get_current_timezone()
+        today = timezone.localdate()
+        morning_dt = timezone.make_aware(datetime.combine(today, time(7, 25)), tz)
+        lunch_out_dt = timezone.make_aware(datetime.combine(today, time(12, 0)), tz)
+        afternoon_in_dt = timezone.make_aware(datetime.combine(today, time(13, 5)), tz)
+        afternoon_ping_dt = timezone.make_aware(datetime.combine(today, time(13, 20)), tz)
+
+        # 1. Morning TIME_IN
+        res_in = record_teacher_gps_ping(
+            user=self.teacher_user,
+            validated_data=self._checkin_payload(
+                action="TIME_IN",
+                device_id="PHONE-MIDDAY-01",
+                biometric_timestamp_ms=int(morning_dt.timestamp() * 1000),
+            ),
+            is_checkin=True,
+            now_override=morning_dt,
+        )
+        self.assertTrue(res_in["is_clocked_in"])
+        self.assertEqual(res_in["zone_status"], "INSIDE")
+
+        # 2. Lunch TIME_OUT_AM sets time_out and checkout coordinates
+        res_out_am = record_teacher_gps_ping(
+            user=self.teacher_user,
+            validated_data=self._checkin_payload(
+                action="TIME_OUT_AM",
+                device_id="PHONE-MIDDAY-01",
+                biometric_timestamp_ms=int(lunch_out_dt.timestamp() * 1000),
+            ),
+            is_checkout=True,
+            now_override=lunch_out_dt,
+        )
+        self.assertFalse(res_out_am["is_clocked_in"])
+        att = TeacherDailyAttendance.objects.get(teacher=self.teacher, attendance_date=today)
+        self.assertEqual(att.time_out, lunch_out_dt)
+        self.assertIsNotNone(att.checkout_latitude)
+        self.assertIsNotNone(att.checkout_longitude)
+
+        # 3. Afternoon TIME_IN_PM clears checkout fields and preserves original morning time_in & status
+        res_in_pm = record_teacher_gps_ping(
+            user=self.teacher_user,
+            validated_data=self._checkin_payload(
+                action="TIME_IN_PM",
+                device_id="PHONE-MIDDAY-01",
+                biometric_timestamp_ms=int(afternoon_in_dt.timestamp() * 1000),
+            ),
+            is_checkin=True,
+            now_override=afternoon_in_dt,
+        )
+        self.assertTrue(res_in_pm["is_clocked_in"])
+        self.assertEqual(res_in_pm["zone_status"], "INSIDE")
+
+        att.refresh_from_db()
+        self.assertEqual(att.time_in, morning_dt)
+        self.assertEqual(att.status, "ON_TIME")
+        self.assertIsNone(att.time_out)
+        self.assertIsNone(att.checkout_latitude)
+        self.assertIsNone(att.checkout_longitude)
+
+        # 4. Subsequent campus GPS ping keeps teacher clocked in and INSIDE
+        ping_res = record_teacher_gps_ping(
+            user=self.teacher_user,
+            validated_data={
+                "latitude": 8.4858,
+                "longitude": 124.6567,
+                "accuracy_meters": 10.0,
+                "device_id": "PHONE-MIDDAY-01",
+            },
+            now_override=afternoon_ping_dt,
+        )
+        self.assertTrue(ping_res["is_clocked_in"])
+        self.assertEqual(ping_res["zone_status"], "INSIDE")
+
+        overview = get_campus_boundary_overview(user=self.admin_user)
+        teacher_row = next(r for r in overview["teacher_list"] if r["teacher_id"] == self.teacher.id)
+        self.assertTrue(teacher_row["is_clocked_in"])
+        self.assertFalse(teacher_row["has_timed_out"])
+        self.assertEqual(teacher_row["zone_status"], "INSIDE")
+
+    def test_campus_audit_history_filters_incidents_by_date_range_and_teacher(self):
+        tz = timezone.get_current_timezone()
+        other_user = User.objects.create_user(
+            username="campus_audit_teacher_two",
+            password="AttendSure2026!",
+            first_name="Liza",
+            last_name="Cruz",
+        )
+        UserProfile.objects.create(user=other_user, role="TEACHER")
+        other_teacher = TeacherProfile.objects.create(
+            user=other_user,
+            employee_id="EMP-CSEC-T2",
+            can_handle_classes=True,
+        )
+
+        inc_early = LoafingIncident.objects.create(
+            incident_type="TEACHER_OUTSIDE_GEOFENCE",
+            status="OPEN",
+            teacher=self.teacher,
+            detected_at=timezone.make_aware(datetime.combine(date(2026, 11, 10), time(10, 0)), tz),
+            remarks="Outside campus on Nov 10",
+        )
+        inc_match = LoafingIncident.objects.create(
+            incident_type="TEACHER_OUTSIDE_GEOFENCE",
+            status="OPEN",
+            teacher=self.teacher,
+            detected_at=timezone.make_aware(datetime.combine(date(2026, 11, 20), time(10, 0)), tz),
+            remarks="Outside campus on Nov 20",
+        )
+        inc_other_teacher = LoafingIncident.objects.create(
+            incident_type="TEACHER_OUTSIDE_GEOFENCE",
+            status="OPEN",
+            teacher=other_teacher,
+            detected_at=timezone.make_aware(datetime.combine(date(2026, 11, 20), time(11, 0)), tz),
+            remarks="Other teacher outside campus on Nov 20",
+        )
+
+        self.client.force_authenticate(user=self.admin_user)
+        res = self.client.get(
+            "/api/v1/campus/audit/",
+            {
+                "date_from": "2026-11-15",
+                "date_to": "2026-11-25",
+                "teacher_id": self.teacher.id,
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        returned_ids = [item["id"] for item in res.data["loafing_incidents"]]
+        self.assertEqual(returned_ids, [inc_match.id])
+        self.assertNotIn(inc_early.id, returned_ids)
+        self.assertNotIn(inc_other_teacher.id, returned_ids)
+
+        bad_date_res = self.client.get("/api/v1/campus/audit/", {"date_from": "invalid-date"})
+        self.assertEqual(bad_date_res.status_code, 200)
+        self.assertEqual(bad_date_res.data["loafing_incidents"], [])
+
 
 class ManilaTimezoneAuditAndTimeFormatTests(APITestCase):
     """Regression coverage for Manila local_day_bounds, single AuditLog writes, and 12-hour formatting."""

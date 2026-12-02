@@ -41,7 +41,15 @@ from common.time_utils import (
 def get_dashboard_overview(*, user, request=None) -> dict:
     started = time_module.perf_counter()
     leader = is_school_leader(user)
-    cache_key = "dashboard:leader" if leader else f"dashboard:teacher:{user.id}"
+    today = timezone.localdate()
+    ver_att = get_cache_version("attendance")
+    ver_campus = get_cache_version("campus")
+    ver_school = get_cache_version("school")
+    host_key = request_cache_host(request)
+    scope_part = "leader" if leader else f"teacher:{user.id}"
+    cache_key = (
+        f"dashboard:{scope_part}:a{ver_att}:c{ver_campus}:s{ver_school}:{today}:{host_key}"
+    )
 
     def _compute() -> dict:
         return _compute_dashboard_overview(user=user, leader=leader, request=request, started=started)

@@ -815,9 +815,12 @@ def save_manual_attendance(
     if not student:
         raise AppError("STUDENT_NOT_FOUND", "Student not found.", 404)
 
+    leader = is_school_leader(user)
     teacher = resolve_teacher_for_user(user)
-    if not is_school_leader(user) and (
-        not teacher or student.id not in get_teacher_student_ids(teacher)
+    if not leader and (
+        not teacher
+        or not teacher.can_handle_classes
+        or student.id not in get_teacher_student_ids(teacher)
     ):
         raise AppError(
             "FORBIDDEN",
@@ -834,20 +837,50 @@ def save_manual_attendance(
     if not enr:
         raise AppError("NOT_ENROLLED", "Student has no active section enrollment.", 400)
 
-    period = (
-        ClassPeriod.objects.filter(id=period_id, section=enr.section).first()
-        if period_id
-        else ClassPeriod.objects.filter(section=enr.section, is_active=True).order_by("start_time").first()
-    )
-    if not period:
-        raise AppError("NO_SCHEDULE", "No active class period found.", 400)
+    is_adviser = bool(teacher and enr.section and enr.section.adviser_id == teacher.id)
+    if period_id:
+        period = ClassPeriod.objects.filter(id=period_id, section=enr.section).first()
+        if not period:
+            raise AppError("NO_SCHEDULE", "No active class period found.", 400)
+        is_period_teacher = bool(teacher and period.teacher_id == teacher.id)
+        if not (leader or is_adviser or is_period_teacher):
+            raise AppError(
+                "FORBIDDEN",
+                "You can only update attendance for your own class period or advisory section.",
+                403,
+            )
+    else:
+        if not (leader or is_adviser):
+            raise AppError(
+                "FORBIDDEN",
+                "Please select your own class period, or ask the homeroom adviser to update attendance.",
+                403,
+            )
+        period = (
+            ClassPeriod.objects.filter(section=enr.section, is_active=True)
+            .order_by("start_time")
+            .first()
+        )
+        if not period:
+            raise AppError("NO_SCHEDULE", "No active class period found.", 400)
 
-    target_date = timezone.localdate()
-    if date_str:
+    today = timezone.localdate()
+    target_date = today
+    if date_str is not None and str(date_str).strip() != "":
         try:
-            target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+            target_date = datetime.strptime(str(date_str).strip(), "%Y-%m-%d").date()
         except ValueError:
-            pass
+            raise AppError(
+                "INVALID_DATE",
+                "Please choose a valid date in YYYY-MM-DD format.",
+                400,
+            )
+        if target_date > today:
+            raise AppError(
+                "FUTURE_DATE",
+                "You cannot record attendance for a future date.",
+                400,
+            )
 
     recorder = teacher or period.teacher or TeacherProfile.objects.filter(user__is_active=True).order_by("id").first()
     now = timezone.now()

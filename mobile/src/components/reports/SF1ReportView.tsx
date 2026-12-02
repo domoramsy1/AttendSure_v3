@@ -42,7 +42,8 @@ export interface Learner {
   father_name: string;
   mother_maiden_name: string;
   guardian_name: string;
-  guardian_relationship: string;
+  guardian_relationship?: string;
+  guardian_rel?: string;
   guardian_contact: string;
   remarks: string;
 }
@@ -136,19 +137,13 @@ export const SF1ReportView: React.FC<SF1ReportViewProps> = ({ data, learners, se
 
   const activeData = data || fetchedData;
 
-  // Dynamic Adviser Resolution
+  // Dynamic Adviser Resolution (fallback only when section adviser is not returned)
   const activeUserFullName =
     user?.full_name ||
     `${user?.first_name || ''} ${user?.last_name || ''}`.trim() ||
     user?.teacher_name ||
     user?.username ||
     '';
-
-  const userRole = String(user?.role || user?.system_role || 'TEACHER')
-    .trim()
-    .toUpperCase();
-
-  const isTeacherRole = userRole === 'TEACHER';
 
   // 1. Memoized Combined Learner List (respects parent search-filtered learners prop)
   const sortedCombinedLearners = useMemo(() => {
@@ -208,8 +203,7 @@ export const SF1ReportView: React.FC<SF1ReportViewProps> = ({ data, learners, se
   if (!activeData) return null;
 
   const resolvedAdviserName =
-    (isTeacherRole && activeUserFullName.length > 0 ? activeUserFullName : null) ||
-    activeData.adviser_name ||
+    (typeof activeData.adviser_name === 'string' && activeData.adviser_name.trim()) ||
     activeUserFullName ||
     'Class Adviser';
 
@@ -256,7 +250,10 @@ export const SF1ReportView: React.FC<SF1ReportViewProps> = ({ data, learners, se
   };
 
   const renderLearnerRow = (learner: Learner, idx: number, forcedSex?: 'M' | 'F') => {
-    const { gName } = parseGuardian(learner.guardian_name, learner.guardian_relationship);
+    const { gName } = parseGuardian(
+      learner.guardian_name,
+      learner.guardian_relationship || learner.guardian_rel || ''
+    );
     return (
       <View key={String(learner.id || idx)} style={styles.tdRow}>
         <Text style={[styles.td, { width: SF1_COLS.num }]}>{idx + 1}</Text>

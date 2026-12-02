@@ -310,9 +310,9 @@ def get_section_class_list(*, user, section_id: int | None = None, request=None)
     enr_ids = [e.id for e in enrollments]
 
     period_logs = dict(
-        ClassAttendance.objects.filter(enrollment_id__in=enr_ids, attendance_date=today).values_list(
-            "enrollment_id", "status"
-        )
+        ClassAttendance.objects.filter(enrollment_id__in=enr_ids, attendance_date=today)
+        .order_by("scanned_at", "id")
+        .values_list("enrollment_id", "status")
     )
     daily_logs = dict(
         DailyAttendance.objects.filter(enrollment_id__in=enr_ids, attendance_date=today).values_list(

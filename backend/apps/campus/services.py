@@ -139,14 +139,20 @@ def update_campus_boundary(
     return boundary
 
 
-def _verify_and_bind_teacher_device(
+def _verify_teacher_device_precheck(
     *,
     teacher,
     device_id: str,
     device_model: str = "",
     request=None,
     require_device: bool = False,
-) -> str:
+) -> tuple[str, str, bool, bool]:
+    """
+    Step A (Read-Only Pre-Check):
+    Validates device presence, 1-to-1 phone ownership, and mismatch rules
+    without modifying the teacher record before biometric and GPS checks pass.
+    Returns (clean_device_id, clean_model, needs_device_binding, needs_model_update).
+    """
     clean_device_id = strip_tags(str(device_id or "")).strip()[:128]
     clean_model = strip_tags(str(device_model or "")).strip()[:100]
     if not clean_device_id:
@@ -162,7 +168,7 @@ def _verify_and_bind_teacher_device(
                 "Your linked phone ID is required to verify your campus location.",
                 403,
             )
-        return ""
+        return "", clean_model, False, False
 
     if not teacher.bound_device_id:
         existing_owner = (
@@ -187,14 +193,85 @@ def _verify_and_bind_teacher_device(
                 "This phone is already linked to another teacher account. Ask your Principal or Admin to unlink it first.",
                 403,
             )
+        return clean_device_id, clean_model, True, False
 
-        teacher.bound_device_id = clean_device_id
-        if clean_model:
-            teacher.device_model = clean_model
-        teacher.device_bound_at = timezone.now()
+    if not hmac.compare_digest(str(teacher.bound_device_id), clean_device_id):
+        record_audit_log(
+            request=request,
+            table_name=teacher._meta.db_table,
+            record_id=teacher.id,
+            action="DEV_REJECT",
+            new_data={
+                "employee_id": teacher.employee_id,
+                "reason": "device_mismatch",
+            },
+        )
+        raise AppError(
+            "DEVICE_MISMATCH",
+            "Your account is linked to a different phone. If you changed phones, ask your Principal or Admin to reset your phone link.",
+            403,
+        )
+
+    needs_model_update = bool(clean_model and not (teacher.device_model or "").strip())
+    return clean_device_id, clean_model, False, needs_model_update
+
+
+def _commit_teacher_device_binding(
+    *,
+    teacher,
+    device_id: str,
+    device_model: str = "",
+    needs_device_binding: bool = False,
+    needs_model_update: bool = False,
+    now=None,
+) -> None:
+    """
+    Step B (Atomic Commit After Validation):
+    Commits 1-to-1 phone binding inside an active database transaction using
+    select_for_update() after all biometric, GPS, jump, and campus checks pass.
+    """
+    if not device_id or (not needs_device_binding and not needs_model_update):
+        return
+
+    locked_teacher = TeacherProfile.objects.select_for_update().get(pk=teacher.pk)
+
+    if needs_device_binding:
+        if locked_teacher.bound_device_id:
+            if not hmac.compare_digest(str(locked_teacher.bound_device_id), device_id):
+                raise AppError(
+                    "DEVICE_MISMATCH",
+                    "Your account is linked to a different phone. If you changed phones, ask your Principal or Admin to reset your phone link.",
+                    403,
+                )
+            if device_model and not (locked_teacher.device_model or "").strip():
+                locked_teacher.device_model = device_model
+                locked_teacher.save(update_fields=["device_model", "updated_at"])
+                teacher.device_model = locked_teacher.device_model
+            teacher.bound_device_id = locked_teacher.bound_device_id
+            teacher.device_bound_at = locked_teacher.device_bound_at
+            return
+
+        existing_owner = (
+            TeacherProfile.objects.select_for_update()
+            .filter(bound_device_id=device_id)
+            .exclude(pk=locked_teacher.pk)
+            .only("id", "employee_id")
+            .first()
+        )
+        if existing_owner:
+            raise AppError(
+                "DEVICE_ALREADY_BOUND",
+                "This phone is already linked to another teacher account. Ask your Principal or Admin to unlink it first.",
+                403,
+            )
+
+        locked_teacher.bound_device_id = device_id
+        if device_model:
+            locked_teacher.device_model = device_model
+        locked_teacher.device_bound_at = now or timezone.now()
         try:
             with transaction.atomic():
-                teacher.save(
+                locked_teacher.save(
                     update_fields=[
                         "bound_device_id",
                         "device_model",
@@ -208,16 +285,42 @@ def _verify_and_bind_teacher_device(
                 "This phone is already linked to another teacher account. Ask your Principal or Admin to unlink it first.",
                 403,
             )
-    elif not hmac.compare_digest(str(teacher.bound_device_id), clean_device_id):
-        raise AppError(
-            "DEVICE_MISMATCH",
-            "Your account is linked to a different phone. If you changed phones, ask your Principal or Admin to reset your phone link.",
-            403,
-        )
-    elif clean_model and not (teacher.device_model or "").strip():
-        teacher.device_model = clean_model
-        teacher.save(update_fields=["device_model", "updated_at"])
 
+        teacher.bound_device_id = locked_teacher.bound_device_id
+        teacher.device_model = locked_teacher.device_model
+        teacher.device_bound_at = locked_teacher.device_bound_at
+        return
+
+    if needs_model_update and device_model and not (locked_teacher.device_model or "").strip():
+        locked_teacher.device_model = device_model
+        locked_teacher.save(update_fields=["device_model", "updated_at"])
+        teacher.device_model = locked_teacher.device_model
+
+
+def _verify_and_bind_teacher_device(
+    *,
+    teacher,
+    device_id: str,
+    device_model: str = "",
+    request=None,
+    require_device: bool = False,
+) -> str:
+    clean_device_id, clean_model, needs_binding, needs_model_update = _verify_teacher_device_precheck(
+        teacher=teacher,
+        device_id=device_id,
+        device_model=device_model,
+        request=request,
+        require_device=require_device,
+    )
+    if needs_binding or needs_model_update:
+        with transaction.atomic():
+            _commit_teacher_device_binding(
+                teacher=teacher,
+                device_id=clean_device_id,
+                device_model=clean_model,
+                needs_device_binding=needs_binding,
+                needs_model_update=needs_model_update,
+            )
     return clean_device_id
 
 
@@ -660,12 +763,14 @@ def record_teacher_gps_ping(
         or header_device_id
         or ""
     )
-    device_id = _verify_and_bind_teacher_device(
-        teacher=teacher,
-        device_id=str(raw_device_id),
-        device_model=telemetry["device_model"],
-        request=request,
-        require_device=is_auth_action,
+    device_id, clean_device_model, needs_device_binding, needs_model_update = (
+        _verify_teacher_device_precheck(
+            teacher=teacher,
+            device_id=str(raw_device_id),
+            device_model=telemetry["device_model"],
+            request=request,
+            require_device=is_auth_action,
+        )
     )
 
     verified_biometric_key: dict | None = None
@@ -814,6 +919,16 @@ def record_teacher_gps_ping(
                     400,
                 )
 
+        # Commit 1-to-1 phone binding only after biometric, GPS, jump, and campus checks all pass
+        _commit_teacher_device_binding(
+            teacher=teacher,
+            device_id=device_id,
+            device_model=clean_device_model,
+            needs_device_binding=needs_device_binding,
+            needs_model_update=needs_model_update,
+            now=now,
+        )
+
         existing_open = None
         grace_minutes = max(0, int(boundary.loafing_grace_minutes or 0))
         grace_remaining_minutes: int | None = None
@@ -957,6 +1072,10 @@ def record_teacher_gps_ping(
                     daily_att.status = att_status
                 elif daily_att.status != "ON_TIME" and att_status == "ON_TIME":
                     daily_att.status = "ON_TIME"
+                if daily_att.time_out is not None:
+                    daily_att.time_out = None
+                    daily_att.checkout_latitude = None
+                    daily_att.checkout_longitude = None
                 daily_att.device_id = device_id
                 daily_att.face_verified_on_device = True
                 daily_att.save()

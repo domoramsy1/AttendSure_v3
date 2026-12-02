@@ -311,7 +311,13 @@ apiClient.interceptors.request.use(
 
     // 2B. Let Axios / React Native set the multipart boundary automatically for FormData uploads
     if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
-      delete config.headers['Content-Type'];
+      if (typeof (config.headers as { delete?: (name: string) => void }).delete === 'function') {
+        (config.headers as { delete: (name: string) => void }).delete('Content-Type');
+        (config.headers as { delete: (name: string) => void }).delete('content-type');
+      } else {
+        delete (config.headers as Record<string, unknown>)['Content-Type'];
+        delete (config.headers as Record<string, unknown>)['content-type'];
+      }
     }
 
     // 3. Attach JWT Bearer token ONLY to requests targeting our own AttendSure server

@@ -1295,3 +1295,133 @@ class WeekdayScheduleFilteringTests(APITestCase):
         self.assertEqual(leader_res.status_code, 201, leader_res.data)
         self.assertTrue(leader_res.data["is_approved"])
         self.assertEqual(leader_res.data["pass_status"], "ACTIVE")
+
+    def test_manual_attendance_enforces_period_ownership_and_strict_date_validation(self):
+        subj_user_a = User.objects.create_user(
+            username="manual_subj_teacher_a",
+            password="AttendSure2026!",
+            first_name="Paolo",
+            last_name="Diaz",
+        )
+        UserProfile.objects.create(user=subj_user_a, role="TEACHER")
+        subj_teacher_a = TeacherProfile.objects.create(
+            user=subj_user_a,
+            employee_id="EMP-MAN-A",
+            can_handle_classes=True,
+        )
+
+        subj_user_b = User.objects.create_user(
+            username="manual_subj_teacher_b",
+            password="AttendSure2026!",
+            first_name="Nora",
+            last_name="Lim",
+        )
+        UserProfile.objects.create(user=subj_user_b, role="TEACHER")
+        subj_teacher_b = TeacherProfile.objects.create(
+            user=subj_user_b,
+            employee_id="EMP-MAN-B",
+            can_handle_classes=True,
+        )
+
+        period_a = ClassPeriod.objects.create(
+            schedule_code="MAN-OWN-P1",
+            section=self.section,
+            subject=self.subj_math,
+            teacher=subj_teacher_a,
+            day_of_week="ALL_WEEKDAYS",
+            start_time=time(7, 30),
+            end_time=time(8, 30),
+            is_active=True,
+        )
+        period_b = ClassPeriod.objects.create(
+            schedule_code="MAN-OWN-P2",
+            section=self.section,
+            subject=self.subj_sci,
+            teacher=subj_teacher_b,
+            day_of_week="ALL_WEEKDAYS",
+            start_time=time(8, 30),
+            end_time=time(9, 30),
+            is_active=True,
+        )
+
+        # 1. Subject teacher A CANNOT manually edit subject teacher B's period (403)
+        self.client.force_authenticate(user=subj_user_a)
+        other_period_res = self.client.post(
+            "/api/v1/attendance/records/",
+            {
+                "student_id": self.student.id,
+                "period_id": period_b.id,
+                "status": "PRESENT",
+            },
+            format="json",
+        )
+        self.assertEqual(other_period_res.status_code, 403, other_period_res.data)
+
+        # 2. Subject teacher A CANNOT omit period_id when not homeroom adviser (403)
+        no_period_res = self.client.post(
+            "/api/v1/attendance/records/",
+            {
+                "student_id": self.student.id,
+                "status": "PRESENT",
+            },
+            format="json",
+        )
+        self.assertEqual(no_period_res.status_code, 403, no_period_res.data)
+
+        # 3. Malformed attendance_date returns 400 INVALID_DATE
+        bad_date_res = self.client.post(
+            "/api/v1/attendance/records/",
+            {
+                "student_id": self.student.id,
+                "period_id": period_a.id,
+                "status": "PRESENT",
+                "attendance_date": "2026-99-99",
+            },
+            format="json",
+        )
+        self.assertEqual(bad_date_res.status_code, 400, bad_date_res.data)
+        self.assertEqual(bad_date_res.data["error_code"], "INVALID_DATE")
+
+        # 4. Future attendance_date returns 400 FUTURE_DATE
+        future_day = (timezone.localdate() + timedelta(days=3)).isoformat()
+        future_date_res = self.client.post(
+            "/api/v1/attendance/records/",
+            {
+                "student_id": self.student.id,
+                "period_id": period_a.id,
+                "status": "PRESENT",
+                "attendance_date": future_day,
+            },
+            format="json",
+        )
+        self.assertEqual(future_date_res.status_code, 400, future_date_res.data)
+        self.assertEqual(future_date_res.data["error_code"], "FUTURE_DATE")
+
+        # 5. Subject teacher A CAN edit their own period on today's date (201)
+        own_ok_res = self.client.post(
+            "/api/v1/attendance/records/",
+            {
+                "student_id": self.student.id,
+                "period_id": period_a.id,
+                "status": "LATE",
+                "attendance_date": timezone.localdate().isoformat(),
+            },
+            format="json",
+        )
+        self.assertEqual(own_ok_res.status_code, 201, own_ok_res.data)
+        self.assertEqual(own_ok_res.data["status"], "LATE")
+
+        # 6. Section homeroom adviser CAN edit any period in their advisory section (201)
+        self.client.force_authenticate(user=self.adviser_user)
+        adviser_ok_res = self.client.post(
+            "/api/v1/attendance/records/",
+            {
+                "student_id": self.student.id,
+                "period_id": period_b.id,
+                "status": "EXCUSED",
+                "attendance_date": timezone.localdate().isoformat(),
+            },
+            format="json",
+        )
+        self.assertEqual(adviser_ok_res.status_code, 201, adviser_ok_res.data)
+        self.assertEqual(adviser_ok_res.data["status"], "EXCUSED")

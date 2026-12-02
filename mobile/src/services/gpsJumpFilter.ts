@@ -32,12 +32,12 @@ export type GpsJumpFilterConfig = {
 };
 
 const DEFAULT_FILTER_CONFIG: GpsJumpFilterConfig = {
-  // Ignore old cached readings from the phone older than 30 seconds
-  maxReadingAgeMs: 30_000,
+  // Ignore old cached readings from the phone older than 2 minutes
+  maxReadingAgeMs: 120_000,
   // Allow up to 15 seconds of small clock difference
   maxFutureClockMs: 15_000,
-  // Ignore blurry readings worse than 60 meters
-  maxAllowedAccuracyMeters: 60,
+  // Ignore blurry readings worse than 250 meters (matches indoor classroom GPS limits)
+  maxAllowedAccuracyMeters: 250,
   // Check for sudden glitches when a reading jumps at least 150 meters
   suspiciousJumpDistanceMeters: 150,
   // 45 m/s is 162 km/h, faster than normal travel on city roads

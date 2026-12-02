@@ -821,6 +821,7 @@ export async function enqueueOfflineHeartbeat(payload: QueuedCampusPingPayload):
     const current = await readRawUnifiedPings();
     const next = pruneAndSortPings([...current, normalized]);
     await writeUnifiedPings(next);
+    emitQueueChanged();
     return next.length;
   } catch {
     return 0;
@@ -1008,7 +1009,7 @@ export async function queueOfflineAction(
   } catch {}
 }
 
-export async function syncOfflineQueue(): Promise<{
+export async function syncOfflineQueue(options?: { skipQrSync?: boolean }): Promise<{
   synced: number;
   alreadySynced?: number;
   rejected?: number;
@@ -1025,8 +1026,16 @@ export async function syncOfflineQueue(): Promise<{
   try {
     await ensureLegacyGpsQueuesMigrated();
 
-    // 1. Batch-sync any queued offline student QR scans
-    const qrResult = await syncOfflineQrScans();
+    // 1. Batch-sync any queued offline student QR scans (unless caller already synced them)
+    const qrResult = options?.skipQrSync
+      ? {
+          synced: 0,
+          alreadySynced: 0,
+          rejected: 0,
+          remaining: (await readQrScansSafe()).length,
+          errorMessage: undefined as string | undefined,
+        }
+      : await syncOfflineQrScans();
     totalSynced += qrResult.synced;
 
     // 2. Chronologically flush the unified offline GPS ping queue

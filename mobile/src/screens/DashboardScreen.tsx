@@ -594,7 +594,7 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
     void refreshUser();
 
     const sub = DeviceEventEmitter.addListener('attendsure:attendance-updated', () => {
-      if (isMounted.current) void loadAllDynamicData();
+      if (isMounted.current) void loadAllDynamicData(true);
     });
 
     return () => {

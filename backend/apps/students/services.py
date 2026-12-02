@@ -138,19 +138,26 @@ def bulk_import_students_csv(
             is_active=True,
         )
 
-    sections_by_name: dict[str, Section] = {
-        sec.name.strip().lower(): sec
-        for sec in Section.objects.filter(is_active=True).select_related("grade_level")
-    }
+    sections_by_grade_and_name: dict[tuple[int, str], Section] = {}
+    sections_by_name_matches: dict[str, list[Section]] = {}
+    for sec in Section.objects.filter(
+        school_year=school_year, is_active=True
+    ).select_related("grade_level"):
+        name_key = sec.name.strip().lower()
+        sections_by_grade_and_name[(sec.grade_level_id, name_key)] = sec
+        sections_by_name_matches.setdefault(name_key, []).append(sec)
+
     default_section = (
         Section.objects.filter(id=default_section_id, is_active=True).first()
         if default_section_id
         else None
     )
     grades_by_key: dict[str, GradeLevel] = {}
+    grades_by_number: dict[int, GradeLevel] = {}
     for gl in GradeLevel.objects.all():
         grades_by_key[gl.name.strip().lower()] = gl
         grades_by_key[gl.code.strip().lower()] = gl
+        grades_by_number[gl.level_number] = gl
 
     existing_students: dict[str, Student] = {
         st.lrn: st for st in Student.objects.select_related("location").all()
@@ -223,16 +230,22 @@ def bulk_import_students_csv(
         target_section = default_section
         if section_name:
             sec_key = section_name.lower()
-            target_section = sections_by_name.get(sec_key)
-            if not target_section and auto_create_sections:
-                grade_obj = grades_by_key.get(grade_raw.lower()) if grade_raw else None
+            target_section = None
+            if grade_raw:
+                grade_obj = grades_by_key.get(grade_raw.lower())
                 if not grade_obj:
-                    num_match = re.search(r"(\d+)", grade_raw or "7")
-                    lvl_num = int(num_match.group(1)) if num_match else 7
-                    g_code = f"G{lvl_num}"
-                    g_name = grade_raw if grade_raw else f"Grade {lvl_num}"
-                    grade_obj = grades_by_key.get(g_code.lower())
+                    num_match = re.search(r"(\d+)", grade_raw)
+                    if num_match:
+                        lvl_num = int(num_match.group(1))
+                        grade_obj = grades_by_number.get(lvl_num) or grades_by_key.get(f"g{lvl_num}")
+                if grade_obj:
+                    target_section = sections_by_grade_and_name.get((grade_obj.id, sec_key))
+                if not target_section and auto_create_sections:
                     if not grade_obj:
+                        num_match = re.search(r"(\d+)", grade_raw)
+                        lvl_num = int(num_match.group(1)) if num_match else 7
+                        g_code = f"G{lvl_num}"
+                        g_name = grade_raw or f"Grade {lvl_num}"
                         grade_obj, _ = GradeLevel.objects.get_or_create(
                             level_number=lvl_num,
                             defaults={
@@ -241,16 +254,45 @@ def bulk_import_students_csv(
                                 "stage": "SHS" if lvl_num >= 11 else "JHS",
                             },
                         )
-                        grades_by_key[g_code.lower()] = grade_obj
-                        grades_by_key[grade_obj.name.lower()] = grade_obj
-
-                target_section, _ = Section.objects.get_or_create(
-                    school_year=school_year,
-                    grade_level=grade_obj,
-                    name=section_name,
-                    defaults={"is_active": True, "capacity": 45},
-                )
-                sections_by_name[sec_key] = target_section
+                        grades_by_key[grade_obj.code.strip().lower()] = grade_obj
+                        grades_by_key[grade_obj.name.strip().lower()] = grade_obj
+                        grades_by_number[grade_obj.level_number] = grade_obj
+                    target_section = sections_by_grade_and_name.get((grade_obj.id, sec_key))
+                    if not target_section:
+                        target_section, _ = Section.objects.get_or_create(
+                            school_year=school_year,
+                            grade_level=grade_obj,
+                            name=section_name,
+                            defaults={"is_active": True, "capacity": 45},
+                        )
+                        sections_by_grade_and_name[(grade_obj.id, sec_key)] = target_section
+                        existing_list = sections_by_name_matches.setdefault(sec_key, [])
+                        if all(s.id != target_section.id for s in existing_list):
+                            existing_list.append(target_section)
+            else:
+                name_matches = sections_by_name_matches.get(sec_key, [])
+                if len(name_matches) == 1:
+                    target_section = name_matches[0]
+                elif len(name_matches) > 1:
+                    skipped_count += 1
+                    errors.append(
+                        {
+                            "row": idx,
+                            "lrn": raw_lrn,
+                            "reason": f"Section '{section_name}' exists in more than one grade level. Please include the grade level in your CSV.",
+                        }
+                    )
+                    continue
+                else:
+                    skipped_count += 1
+                    errors.append(
+                        {
+                            "row": idx,
+                            "lrn": raw_lrn,
+                            "reason": f"Please include the grade level for section '{section_name}' so it can be matched to the right grade.",
+                        }
+                    )
+                    continue
 
         if not target_section:
             skipped_count += 1

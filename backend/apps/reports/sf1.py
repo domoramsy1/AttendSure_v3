@@ -80,6 +80,7 @@ def generate_sf1_report(
             "mother_maiden_name": st.mother_maiden_name,
             "guardian_name": st.guardian_name,
             "guardian_rel": st.guardian_relationship,
+            "guardian_relationship": st.guardian_relationship,
             "guardian_contact": st.guardian_contact,
             "remarks": enr.remarks,
         }

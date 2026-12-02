@@ -135,19 +135,13 @@ export const SF2ReportView: React.FC<SF2ReportViewProps> = ({
 
   const activeData = data || fetchedData;
 
-  // 1. Dynamic Teacher Signatory Resolution
+  // 1. Dynamic Teacher Signatory Resolution (fallback only when section adviser is empty)
   const activeUserFullName =
     user?.full_name ||
     `${user?.first_name || ''} ${user?.last_name || ''}`.trim() ||
     user?.teacher_name ||
     user?.username ||
     '';
-
-  const userRole = String(user?.role || user?.system_role || 'TEACHER')
-    .trim()
-    .toUpperCase();
-
-  const isTeacherRole = userRole === 'TEACHER';
 
   // 2. Safe Array Normalization (supports optional search-filtered learners prop)
   const schoolDays: SchoolDay[] = Array.isArray(activeData?.school_days)
@@ -285,8 +279,7 @@ export const SF2ReportView: React.FC<SF2ReportViewProps> = ({
   if (!activeData) return null;
 
   const resolvedTeacherName =
-    (isTeacherRole && activeUserFullName.length > 0 ? activeUserFullName : null) ||
-    activeData.adviser_name ||
+    (typeof activeData.adviser_name === 'string' && activeData.adviser_name.trim()) ||
     activeUserFullName ||
     'Class Adviser';
 

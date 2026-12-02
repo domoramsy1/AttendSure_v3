@@ -604,6 +604,11 @@ class GeofencingAndLoafingEngineTests(APITestCase):
         self.assertEqual(checkin.data["zone_status"], "INSIDE")
         self.assertTrue(TeacherDailyAttendance.objects.filter(teacher=self.teacher).exists())
 
+        # Simulate realistic walking time (~4 min) before the outside-campus ping
+        TeacherLocationPing.objects.filter(id=checkin.data["ping_id"]).update(
+            recorded_at=timezone.now() - timedelta(minutes=4)
+        )
+
         # 2. Ping ~500m outside boundary without ExitPass -> LOAFING_ALERT + OPEN incident
         outside = self.client.post(
             "/api/v1/campus/ping/",
@@ -622,6 +627,11 @@ class GeofencingAndLoafingEngineTests(APITestCase):
         incident = LoafingIncident.objects.get(id=inc_id)
         self.assertEqual(incident.incident_type, "TEACHER_OUTSIDE_GEOFENCE")
         self.assertEqual(incident.status, "OPEN")
+
+        # Simulate realistic walking time (~2 min) before returning inside campus
+        TeacherLocationPing.objects.filter(id=outside.data["ping_id"]).update(
+            recorded_at=timezone.now() - timedelta(minutes=2)
+        )
 
         # 3. Return inside campus -> auto-resolves open incident to RETURNED
         returned = self.client.post(

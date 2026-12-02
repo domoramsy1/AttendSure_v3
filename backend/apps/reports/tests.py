@@ -722,3 +722,86 @@ class PrintPackApiTests(TestCase):
         self.assertEqual(sf4_sec_a["daily_average"], sf2["metrics"]["average_daily_attendance"])
         self.assertEqual(sf4_sec_a["attendance_percentage"], sf2["metrics"]["percentage_attendance"])
         self.assertEqual(sf4_sec_a["dropped_out_month"], sf2["metrics"]["drop_out"])
+
+    def test_sf1_guardian_relationship_parity_and_print_pack_browser_html_accept_header(self):
+        self.stu_a2.guardian_relationship = "Mother"
+        self.stu_a2.save(update_fields=["guardian_relationship"])
+
+        client = self._client(self.admin_user)
+
+        # 1. SF1 returns both guardian_rel and guardian_relationship
+        sf1_res = client.get(f"/api/v1/reports/sf1/{self.sec_a.id}/")
+        self.assertEqual(sf1_res.status_code, 200, sf1_res.data)
+        learner_row = next(s for s in sf1_res.data["students"] if s["id"] == self.stu_a2.id)
+        self.assertEqual(learner_row["guardian_rel"], "Mother")
+        self.assertEqual(learner_row["guardian_relationship"], "Mother")
+
+        # 2. PrintPackView succeeds (200, not 406) when a browser sends Accept: text/html
+        for accept_hdr in (
+            "text/html",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ):
+            html_res = client.get(
+                "/api/v1/reports/print-pack/?pack_type=CLASS_LIST&scope=ALL&export_format=html",
+                HTTP_ACCEPT=accept_hdr,
+            )
+            self.assertEqual(html_res.status_code, 200, f"Failed for Accept={accept_hdr}")
+            self.assertIn("text/html", html_res["Content-Type"])
+            self.assertIn("AttendSure National High School", html_res.content.decode("utf-8"))
+
+        # 3. Bulk academic directory PDF builds cleanly with a populated generated_at timestamp
+        from apps.reports.document_exports import build_bulk_academic_directory_pdf
+
+        pdf_bytes = build_bulk_academic_directory_pdf(
+            {
+                "school": {"school_name": "AttendSure National High School"},
+                "students": [
+                    {
+                        "lrn": self.stu_a2.lrn,
+                        "full_name": self.stu_a2.full_name,
+                        "sex": "Female",
+                        "section_label": "Grade 7 - Rizal",
+                        "education_level": "Junior High School",
+                        "school_year_label": "2026-2027",
+                        "adviser_name": self.teacher_a.full_name,
+                        "enrolled_subjects_count": 1,
+                        "enrollment_status_label": "Enrolled",
+                    }
+                ],
+            },
+            "Total Students: 1",
+        )
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+
+    def test_dashboard_overview_cache_keys_isolate_hosts_and_respect_cache_version_bumps(self):
+        from django.test import RequestFactory
+        from apps.reports.selectors import get_dashboard_overview
+        from common.cache_utils import bump_cache_version
+
+        cache.clear()
+        rf = RequestFactory()
+        req_local = rf.get("/api/v1/reports/dashboard/", HTTP_HOST="localhost:8000")
+        req_tailscale = rf.get(
+            "/api/v1/reports/dashboard/",
+            HTTP_HOST="attendsure.tailfda8ed.ts.net",
+            secure=True,
+        )
+
+        # Populate cache under both hosts
+        res_local = get_dashboard_overview(user=self.admin_user, request=req_local)
+        res_remote = get_dashboard_overview(user=self.admin_user, request=req_tailscale)
+        self.assertEqual(res_local["total_students"], 3)
+        self.assertEqual(res_remote["total_students"], 3)
+
+        # Add a new student and bump school cache version -> dashboard reflects fresh count immediately
+        Student.objects.create(
+            lrn="100000000098",
+            first_name="Maya",
+            last_name="Navarro",
+            gender="Female",
+            birth_date=date(2013, 6, 15),
+            is_active=True,
+        )
+        bump_cache_version("school")
+        refreshed = get_dashboard_overview(user=self.admin_user, request=req_tailscale)
+        self.assertEqual(refreshed["total_students"], 4)
