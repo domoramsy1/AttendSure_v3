@@ -6,14 +6,21 @@
  * File: web/src/components/tabs/LoafingMonitorPanel.tsx
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import apiClient from '../../api/client';
 import { API_ROUTES, extractApiError } from '../../api/routes';
 import { useTheme } from '../../context/ThemeContext';
 import { useAlert } from '../../context/AlertContext';
 import { sanitizeText } from '../../theme/tokens';
 import { StatusBadge } from '../common/StatusBadge';
-import { canResolveLoafing, getCurrentUserFromStorage } from '../../utils/permissions';
+import { Button } from '../ui/Button';
+import { downloadAuthenticatedExport } from '../../utils/downloadExport';
+import {
+  canResolveLoafing,
+  getCurrentUserFromStorage,
+  isSchoolLeader,
+  isTeachingStaff,
+} from '../../utils/permissions';
 import { formatDateTime12h } from '../../utils/timeFormat';
 import {
   CAMPUS_ALERT_FILTER_OPTIONS,
@@ -31,6 +38,7 @@ import {
   Check,
   XCircle,
   FileCheck,
+  Download,
 } from 'lucide-react';
 
 export interface LoafingIncidentItem {
@@ -44,6 +52,7 @@ export interface LoafingIncidentItem {
   class_period_label?: string;
   pass_number?: string;
   distance_meters?: number | null;
+  incident_date?: string;
   detected_at: string;
   resolved_at?: string | null;
   remarks: string;
@@ -58,14 +67,19 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
   const { tokens, brand, ui } = useTheme();
   const { showAlert } = useAlert();
 
-  const isLeader = canResolveLoafing(getCurrentUserFromStorage());
+  const currentUser = getCurrentUserFromStorage();
+  const isLeader = canResolveLoafing(currentUser);
+  const canDownloadPdf = isSchoolLeader(currentUser) || isTeachingStaff(currentUser);
 
   const [incidents, setIncidents] = useState<LoafingIncidentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [auditing, setAuditing] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [resolvingId, setResolvingId] = useState<number | null>(null);
   const [typeFilter, setTypeFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
   const [remarksById, setRemarksById] = useState<Record<number, string>>({});
 
   const abortRef = useRef<AbortController | null>(null);
@@ -183,6 +197,53 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
     }
   };
 
+  const visibleIncidents = useMemo(() => {
+    if (!dateFrom && !dateTo) return incidents;
+    return incidents.filter((inc) => {
+      const incDate = (inc.incident_date || inc.detected_at || '').slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(incDate)) return true;
+      if (dateFrom && incDate < dateFrom) return false;
+      if (dateTo && incDate > dateTo) return false;
+      return true;
+    });
+  }, [incidents, dateFrom, dateTo]);
+
+  const handleDownloadPdf = async () => {
+    if (!canDownloadPdf || downloadingPdf) return;
+    if (dateFrom && dateTo && dateFrom > dateTo) {
+      showAlert({
+        title: 'Invalid Date Range',
+        message: 'Start date must be on or before the end date.',
+        type: 'warning',
+      });
+      return;
+    }
+
+    setDownloadingPdf(true);
+    try {
+      const todayStamp = new Date().toISOString().slice(0, 10);
+      await downloadAuthenticatedExport({
+        url: API_ROUTES.reports.loafingIncidentsPdf,
+        params: {
+          incident_type: typeFilter !== 'ALL' ? typeFilter : undefined,
+          status: statusFilter !== 'ALL' ? statusFilter : undefined,
+          date_from: dateFrom || undefined,
+          date_to: dateTo || undefined,
+        },
+        fallbackFilename: `AttendSure_Loafing_Incident_Report_${todayStamp}.pdf`,
+        expectedContentType: 'application/pdf',
+      });
+    } catch (err: unknown) {
+      showAlert({
+        title: 'PDF Download Failed',
+        message: extractApiError(err, 'Could not download the Loafing Incident Report PDF. Please try again.'),
+        type: 'error',
+      });
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
   return (
     <div style={{ ...ui.card, padding: 0, overflow: 'hidden' }}>
       <div
@@ -243,6 +304,51 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
             <option value="CONFIRMED_LOAFING">Confirmed Loafing / Cutting</option>
           </select>
 
+          <input
+            type="date"
+            aria-label="Incident start date"
+            title="Start date"
+            value={dateFrom}
+            onChange={(e) => setDateFrom(e.target.value)}
+            style={{ ...ui.input, width: 'auto', padding: '4px 8px', fontSize: '0.74rem' }}
+          />
+
+          <input
+            type="date"
+            aria-label="Incident end date"
+            title="End date"
+            value={dateTo}
+            onChange={(e) => setDateTo(e.target.value)}
+            style={{ ...ui.input, width: 'auto', padding: '4px 8px', fontSize: '0.74rem' }}
+          />
+
+          {(dateFrom || dateTo) && (
+            <button
+              type="button"
+              onClick={() => {
+                setDateFrom('');
+                setDateTo('');
+              }}
+              style={{ ...ui.btnSecondary, padding: '5px 8px', fontSize: '0.70rem' }}
+            >
+              Clear Dates
+            </button>
+          )}
+
+          {canDownloadPdf && (
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              loading={downloadingPdf}
+              disabled={downloadingPdf}
+              icon={<Download size={14} />}
+              onClick={() => void handleDownloadPdf()}
+            >
+              {downloadingPdf ? 'Preparing PDF...' : 'Download PDF'}
+            </Button>
+          )}
+
           {isLeader && (
             <button
               type="button"
@@ -281,13 +387,13 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
             </tr>
           </thead>
           <tbody>
-            {loading && incidents.length === 0 ? (
+            {loading && visibleIncidents.length === 0 ? (
               <tr>
                 <td colSpan={isLeader ? 7 : 6} style={{ padding: 28, textAlign: 'center', color: tokens.textMuted }}>
                   Loading alerts...
                 </td>
               </tr>
-            ) : incidents.length === 0 ? (
+            ) : visibleIncidents.length === 0 ? (
               <tr>
                 <td colSpan={isLeader ? 7 : 6} style={{ padding: 28, textAlign: 'center', color: tokens.textMuted }}>
                   <CheckCircle2 size={20} color={brand.success} style={{ margin: '0 auto 6px', display: 'block' }} />
@@ -295,7 +401,7 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
                 </td>
               </tr>
             ) : (
-              incidents.map((inc) => (
+              visibleIncidents.map((inc) => (
                 <tr key={inc.id}>
                   <td style={ui.td}>
                     <div style={{ fontWeight: 800, color: tokens.textPrimary }}>{inc.person_name || 'Unknown'}</div>

@@ -4,10 +4,13 @@
 # D:\AttendSure_V3\backend\apps\reports\views.py
 import csv
 import io
+import re
+from datetime import date
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.template.loader import render_to_string
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from django.utils.html import escape, strip_tags
 from rest_framework import renderers, status
 from rest_framework.response import Response
@@ -19,6 +22,12 @@ from apps.attendance.loafing_detector import detect_daily_student_loafing
 from common.audit import record_audit_log
 from common.exceptions import AppError
 from common.permissions import IsSchoolLeader, IsTeacherOrLeader, is_school_leader
+from .document_exports import (
+    build_file_response,
+    build_loafing_incident_report_pdf,
+    build_sardo_risk_list_pdf,
+    safe_download_filename,
+)
 from .edfi import build_edfi_v6_export
 from .printables import (
     apply_html_security_headers,
@@ -30,7 +39,9 @@ from .printables import (
 from .selectors import (
     get_dashboard_overview,
     get_dropout_risk_report,
+    get_loafing_incident_pdf_payload,
     get_monthly_dtr_data,
+    get_sardo_risk_pdf_payload,
     get_sdg_impact_summary,
     get_system_status,
 )
@@ -649,6 +660,95 @@ class ReportAuditLogView(APIView):
         return Response({"ok": True, "logged": True}, status=status.HTTP_201_CREATED)
 
 
+class _BinaryPdfRenderer(renderers.BaseRenderer):
+    media_type = "application/pdf"
+    format = "pdf"
+    charset = None
+    render_style = "binary"
+
+    def render(self, data, accepted_media_type=None, renderer_context=None):
+        return data
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_VALID_SARDO_RISK_LEVELS = {"ALL", "CRITICAL_SARDO", "EARLY_WARNING"}
+_VALID_LOAFING_INCIDENT_TYPES = {
+    "ALL",
+    "TEACHER_OUTSIDE_GEOFENCE",
+    "TEACHER_SIGNAL_LOST",
+    "STUDENT_CUTTING_CLASS",
+    "EXPIRED_EXIT_PASS",
+}
+_VALID_LOAFING_STATUSES = {"ALL", "OPEN", "RETURNED", "EXCUSED", "CONFIRMED_LOAFING"}
+
+
+def _parse_optional_positive_id(raw, *, name: str) -> int | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or s.upper() == "ALL":
+        return None
+    if not s.isascii() or not s.isdigit() or int(s) <= 0:
+        raise AppError(
+            f"INVALID_{name.upper()}",
+            f"{name.replace('_', ' ').title()} must be a positive whole number.",
+            400,
+        )
+    return int(s)
+
+
+def _parse_optional_iso_date(raw, *, name: str) -> date | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if not _ISO_DATE_RE.match(s):
+        raise AppError(
+            f"INVALID_{name.upper()}",
+            f"{name.replace('_', ' ').title()} must use YYYY-MM-DD format.",
+            400,
+        )
+    try:
+        parsed = parse_date(s)
+    except (TypeError, ValueError):
+        parsed = None
+    if parsed is None:
+        raise AppError(
+            f"INVALID_{name.upper()}",
+            f"{name.replace('_', ' ').title()} is not a valid calendar date.",
+            400,
+        )
+    return parsed
+
+
+def _parse_optional_choice(raw, *, name: str, allowed: set[str], default: str = "ALL") -> str:
+    if raw is None:
+        return default
+    s = str(raw).strip().upper()
+    if not s:
+        return default
+    if s not in allowed:
+        raise AppError(
+            f"INVALID_{name.upper()}",
+            f"Invalid {name.replace('_', ' ')} filter value.",
+            400,
+        )
+    return s
+
+
+def _parse_optional_search(raw) -> str:
+    if raw is None:
+        return ""
+    s = str(raw)
+    if "\x00" in s:
+        raise AppError("INVALID_SEARCH", "Search filter contains invalid characters.", 400)
+    cleaned = s.strip()
+    if len(cleaned) > 120:
+        raise AppError("INVALID_SEARCH", "Search filter must be 120 characters or fewer.", 400)
+    return cleaned[:80]
+
+
 class DropoutRiskView(APIView):
     permission_classes = [IsTeacherOrLeader]
 
@@ -661,6 +761,135 @@ class DropoutRiskView(APIView):
                 request=request,
             )
         )
+
+
+class SardoRiskPdfView(APIView):
+    """GET /api/v1/reports/dropout-risk/pdf/ — Official 30-Day SARDO Risk List PDF download."""
+
+    permission_classes = [IsTeacherOrLeader]
+    renderer_classes = [renderers.JSONRenderer, _BinaryPdfRenderer]
+
+    def get(self, request):
+        section_id = _parse_optional_positive_id(
+            request.query_params.get("section_id"), name="section_id"
+        )
+        grade_level_id = _parse_optional_positive_id(
+            request.query_params.get("grade_level_id"), name="grade_level_id"
+        )
+        risk_level = _parse_optional_choice(
+            request.query_params.get("risk_level"),
+            name="risk_level",
+            allowed=_VALID_SARDO_RISK_LEVELS,
+        )
+        search = _parse_optional_search(request.query_params.get("search"))
+
+        payload = get_sardo_risk_pdf_payload(
+            user=request.user,
+            section_id=section_id,
+            grade_level_id=grade_level_id,
+            risk_level=risk_level,
+            search=search,
+            request=request,
+        )
+        pdf_bytes = build_sardo_risk_list_pdf(payload)
+
+        record_audit_log(
+            request=request,
+            table_name="deped_reports",
+            record_id=section_id or 0,
+            action="EXPORT",
+            new_data={
+                "report": "sardo_30day_risk_list_pdf",
+                "section_id": section_id,
+                "grade_level_id": grade_level_id,
+                "risk_level": risk_level,
+                "flagged_count": payload["summary"]["total_flagged"],
+            },
+        )
+
+        today_str = timezone.localdate().strftime("%Y-%m-%d")
+        filename = safe_download_filename(f"AttendSure_30Day_SARDO_Risk_List_{today_str}", "pdf")
+        return build_file_response(pdf_bytes, "application/pdf", filename)
+
+
+class LoafingIncidentReportPdfView(APIView):
+    """GET /api/v1/reports/loafing-incidents/pdf/ — Official Loafing Incident Report PDF download."""
+
+    permission_classes = [IsTeacherOrLeader]
+    renderer_classes = [renderers.JSONRenderer, _BinaryPdfRenderer]
+
+    def get(self, request):
+        date_from = _parse_optional_iso_date(
+            request.query_params.get("date_from"), name="date_from"
+        )
+        date_to = _parse_optional_iso_date(
+            request.query_params.get("date_to"), name="date_to"
+        )
+        single_date = _parse_optional_iso_date(
+            request.query_params.get("date"), name="date"
+        )
+        if single_date is not None and date_from is None and date_to is None:
+            date_from = single_date
+            date_to = single_date
+
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise AppError(
+                "INVALID_DATE_RANGE",
+                "Start date must be on or before the end date.",
+                400,
+            )
+
+        incident_type = _parse_optional_choice(
+            request.query_params.get("incident_type"),
+            name="incident_type",
+            allowed=_VALID_LOAFING_INCIDENT_TYPES,
+        )
+        status_filter = _parse_optional_choice(
+            request.query_params.get("status"),
+            name="status",
+            allowed=_VALID_LOAFING_STATUSES,
+        )
+        department_id = _parse_optional_positive_id(
+            request.query_params.get("department_id"), name="department_id"
+        )
+        section_id = _parse_optional_positive_id(
+            request.query_params.get("section_id"), name="section_id"
+        )
+        search = _parse_optional_search(request.query_params.get("search"))
+
+        payload = get_loafing_incident_pdf_payload(
+            user=request.user,
+            date_from=date_from,
+            date_to=date_to,
+            incident_type=incident_type,
+            status_filter=status_filter,
+            department_id=department_id,
+            section_id=section_id,
+            search=search,
+            request=request,
+        )
+        pdf_bytes = build_loafing_incident_report_pdf(payload)
+
+        record_audit_log(
+            request=request,
+            table_name="loafing_incidents",
+            record_id=section_id or department_id or 0,
+            action="EXPORT",
+            new_data={
+                "report": "loafing_incident_report_pdf",
+                "date_from": str(date_from) if date_from else "",
+                "date_to": str(date_to) if date_to else "",
+                "incident_type": incident_type,
+                "status": status_filter,
+                "department_id": department_id,
+                "section_id": section_id,
+                "incident_count": payload["summary"]["total_incidents"],
+            },
+        )
+
+        today_str = timezone.localdate().strftime("%Y-%m-%d")
+        filename = safe_download_filename(f"AttendSure_Loafing_Incident_Report_{today_str}", "pdf")
+        return build_file_response(pdf_bytes, "application/pdf", filename)
 
 
 class SdgImpactView(APIView):

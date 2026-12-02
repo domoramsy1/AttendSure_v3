@@ -26,8 +26,12 @@ import {
 import apiClient from '../../api/client';
 import { API_ROUTES, extractApiError } from '../../api/routes';
 import { useApiResource } from '../../hooks/useApiResource';
+import { useAlert } from '../../context/AlertContext';
 import { useTheme } from '../../context/ThemeContext';
-import { getCurrentUserFromStorage, isSchoolLeader } from '../../utils/permissions';
+import { sanitizeText } from '../../theme/tokens';
+import { Button } from '../ui/Button';
+import { downloadAuthenticatedExport } from '../../utils/downloadExport';
+import { getCurrentUserFromStorage, isSchoolLeader, isTeachingStaff } from '../../utils/permissions';
 
 interface EmergencyStudent {
   student_id: number;
@@ -54,8 +58,11 @@ interface EmergencyRollCallData {
 }
 
 export const EnterpriseSDGWidget: React.FC = () => {
-  const { tokens, brand } = useTheme();
-  const isLeader = isSchoolLeader(getCurrentUserFromStorage());
+  const { tokens, brand, ui } = useTheme();
+  const { showAlert } = useAlert();
+  const currentUser = getCurrentUserFromStorage();
+  const isLeader = isSchoolLeader(currentUser);
+  const canDownloadSardoPdf = isLeader || isTeachingStaff(currentUser);
 
   const { data: impactData, loading: loadingImpact, reload: reloadImpact } = useApiResource<any>(
     API_ROUTES.reports.sdgImpact,
@@ -65,8 +72,15 @@ export const EnterpriseSDGWidget: React.FC = () => {
     API_ROUTES.reports.dropoutRisk,
     null
   );
+  const { data: gradesRaw } = useApiResource<any>(API_ROUTES.school.gradeLevels, null, { page_size: 200 });
+  const { data: sectionsRaw } = useApiResource<any>(API_ROUTES.school.sections, null, { page_size: 300 });
 
   const [showAtRiskList, setShowAtRiskList] = useState<boolean>(true);
+  const [sardoGradeFilter, setSardoGradeFilter] = useState<string>('ALL');
+  const [sardoSectionFilter, setSardoSectionFilter] = useState<string>('ALL');
+  const [sardoRiskFilter, setSardoRiskFilter] = useState<string>('ALL');
+  const [sardoSearch, setSardoSearch] = useState<string>('');
+  const [downloadingSardoPdf, setDownloadingSardoPdf] = useState<boolean>(false);
   const [rollCallOpen, setRollCallOpen] = useState<boolean>(false);
   const [rollCallLoading, setRollCallLoading] = useState<boolean>(false);
   const [rollCallData, setRollCallData] = useState<EmergencyRollCallData | null>(null);
@@ -233,6 +247,75 @@ export const EnterpriseSDGWidget: React.FC = () => {
   const paperlessMetrics = impactData?.sdg_metrics?.sdg_12_and_13_climate_and_sustainability;
   const governanceMetrics = impactData?.sdg_metrics?.sdg_16_accountable_institutions;
   const atRiskStudents = Array.isArray(sardoData?.at_risk_students) ? sardoData.at_risk_students : [];
+
+  const gradeOptions = useMemo(() => {
+    const rawList = Array.isArray(gradesRaw)
+      ? gradesRaw
+      : Array.isArray(gradesRaw?.results)
+        ? gradesRaw.results
+        : [];
+    return [...rawList].sort((a: any, b: any) => Number(a.level_number || 0) - Number(b.level_number || 0));
+  }, [gradesRaw]);
+
+  const sectionOptions = useMemo(() => {
+    const rawList = Array.isArray(sectionsRaw)
+      ? sectionsRaw
+      : Array.isArray(sectionsRaw?.results)
+        ? sectionsRaw.results
+        : [];
+    return rawList.filter((sec: any) => {
+      if (sardoGradeFilter === 'ALL') return true;
+      const glId = typeof sec.grade_level === 'object' ? sec.grade_level?.id : sec.grade_level;
+      return String(glId ?? sec.grade_level_id ?? '') === sardoGradeFilter;
+    });
+  }, [sectionsRaw, sardoGradeFilter]);
+
+  const filteredAtRiskStudents = useMemo(() => {
+    const cleanQ = sardoSearch.trim().toLowerCase();
+    return atRiskStudents.filter((st: any) => {
+      if (sardoGradeFilter !== 'ALL' && String(st.grade_level_id ?? '') !== sardoGradeFilter) {
+        return false;
+      }
+      if (sardoSectionFilter !== 'ALL' && String(st.section_id ?? '') !== sardoSectionFilter) {
+        return false;
+      }
+      if (sardoRiskFilter !== 'ALL' && String(st.risk_level ?? '').toUpperCase() !== sardoRiskFilter) {
+        return false;
+      }
+      if (cleanQ) {
+        const hay = `${st.full_name || ''} ${st.lrn || ''} ${st.section || ''} ${st.adviser_name || ''}`.toLowerCase();
+        if (!hay.includes(cleanQ)) return false;
+      }
+      return true;
+    });
+  }, [atRiskStudents, sardoGradeFilter, sardoSectionFilter, sardoRiskFilter, sardoSearch]);
+
+  const handleDownloadSardoPdf = async () => {
+    if (!canDownloadSardoPdf || downloadingSardoPdf) return;
+    setDownloadingSardoPdf(true);
+    try {
+      const todayStamp = new Date().toISOString().slice(0, 10);
+      await downloadAuthenticatedExport({
+        url: API_ROUTES.reports.dropoutRiskPdf,
+        params: {
+          grade_level_id: sardoGradeFilter !== 'ALL' ? sardoGradeFilter : undefined,
+          section_id: sardoSectionFilter !== 'ALL' ? sardoSectionFilter : undefined,
+          risk_level: sardoRiskFilter !== 'ALL' ? sardoRiskFilter : undefined,
+          search: sanitizeText(sardoSearch, 80) || undefined,
+        },
+        fallbackFilename: `AttendSure_30Day_SARDO_Risk_List_${todayStamp}.pdf`,
+        expectedContentType: 'application/pdf',
+      });
+    } catch (err: unknown) {
+      showAlert({
+        title: 'PDF Download Failed',
+        message: extractApiError(err, 'Could not download the 30-Day SARDO Risk List PDF. Please try again.'),
+        type: 'error',
+      });
+    } finally {
+      setDownloadingSardoPdf(false);
+    }
+  };
 
   return (
     <div style={{ ...containerStyle, backgroundColor: tokens.bgSurface, borderColor: tokens.borderSubtle }}>
@@ -663,32 +746,103 @@ export const EnterpriseSDGWidget: React.FC = () => {
       <div style={{ ...sardoBoxStyle, backgroundColor: tokens.bgSurfaceSubtle, borderColor: tokens.borderSubtle }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <AlertTriangle size={17} color={atRiskStudents.length > 0 ? brand.danger : brand.success} />
+            <AlertTriangle size={17} color={filteredAtRiskStudents.length > 0 ? brand.danger : brand.success} />
             <span style={{ fontSize: '0.88rem', fontWeight: 800, color: tokens.textPrimary }}>
-              SARDO Dropout Early-Warning Class List (Last 30 Days: {atRiskStudents.length} Flagged)
+              SARDO Dropout Early-Warning Class List (Last 30 Days: {filteredAtRiskStudents.length} Flagged)
             </span>
           </div>
-          {atRiskStudents.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowAtRiskList(!showAtRiskList)}
-              style={{
-                ...toggleBtnStyle,
-                backgroundColor: tokens.bgSurface,
-                borderColor: tokens.borderStrong,
-                color: tokens.textPrimary,
-              }}
-            >
-              {showAtRiskList ? 'Hide Class List' : 'Show Class List'}
-            </button>
-          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {canDownloadSardoPdf && (
+              <Button
+                type="button"
+                size="sm"
+                variant="primary"
+                loading={downloadingSardoPdf}
+                disabled={downloadingSardoPdf}
+                icon={<Download size={14} />}
+                onClick={() => void handleDownloadSardoPdf()}
+              >
+                {downloadingSardoPdf ? 'Preparing PDF...' : 'Download PDF'}
+              </Button>
+            )}
+            {filteredAtRiskStudents.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowAtRiskList(!showAtRiskList)}
+                style={{
+                  ...toggleBtnStyle,
+                  backgroundColor: tokens.bgSurface,
+                  borderColor: tokens.borderStrong,
+                  color: tokens.textPrimary,
+                }}
+              >
+                {showAtRiskList ? 'Hide Class List' : 'Show Class List'}
+              </button>
+            )}
+          </div>
         </div>
 
-        {atRiskStudents.length === 0 ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+          <select
+            aria-label="Filter SARDO list by grade level"
+            value={sardoGradeFilter}
+            onChange={(e) => {
+              setSardoGradeFilter(e.target.value);
+              setSardoSectionFilter('ALL');
+            }}
+            style={{ ...ui.input, width: 'auto', padding: '5px 9px', fontSize: '0.74rem' }}
+          >
+            <option value="ALL">All Grades</option>
+            {gradeOptions.map((g: any) => (
+              <option key={g.id} value={String(g.id)}>
+                {g.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter SARDO list by section"
+            value={sardoSectionFilter}
+            onChange={(e) => setSardoSectionFilter(e.target.value)}
+            style={{ ...ui.input, width: 'auto', padding: '5px 9px', fontSize: '0.74rem' }}
+          >
+            <option value="ALL">All Sections</option>
+            {sectionOptions.map((sec: any) => (
+              <option key={sec.id} value={String(sec.id)}>
+                {sec.display_label || `${sec.grade_level_name ? `${sec.grade_level_name} - ` : ''}${sec.name}`}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter SARDO list by risk level"
+            value={sardoRiskFilter}
+            onChange={(e) => setSardoRiskFilter(e.target.value)}
+            style={{ ...ui.input, width: 'auto', padding: '5px 9px', fontSize: '0.74rem' }}
+          >
+            <option value="ALL">All Risk Levels</option>
+            <option value="CRITICAL_SARDO">Critical SARDO</option>
+            <option value="EARLY_WARNING">Early Warning</option>
+          </select>
+
+          <input
+            type="text"
+            aria-label="Search SARDO class list"
+            maxLength={80}
+            value={sardoSearch}
+            onChange={(e) => setSardoSearch(e.target.value.replace(/[\u0000-\u001F\u007F<>]/g, '').slice(0, 80))}
+            placeholder="Search student, LRN, or adviser..."
+            style={{ ...ui.input, width: 210, padding: '5px 9px', fontSize: '0.74rem' }}
+          />
+        </div>
+
+        {filteredAtRiskStudents.length === 0 ? (
           <div style={{ ...healthyBannerStyle, backgroundColor: tokens.successLight, color: brand.success }}>
             <CheckCircle2 size={16} color={brand.success} />
             <span>
-              Zero learners are currently flagged for SARDO dropout risk over the last 30 days. All class lists have healthy attendance.
+              {atRiskStudents.length === 0
+                ? 'Zero learners are currently flagged for SARDO dropout risk over the last 30 days. All class lists have healthy attendance.'
+                : 'No students match the selected SARDO filters.'}
             </span>
           </div>
         ) : (
@@ -705,7 +859,7 @@ export const EnterpriseSDGWidget: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {atRiskStudents.slice(0, 12).map((st: any) => {
+                  {filteredAtRiskStudents.slice(0, 12).map((st: any) => {
                     const isCritical = st.risk_level === 'CRITICAL_SARDO';
                     return (
                       <tr key={st.student_id} style={{ borderTop: `1px solid ${tokens.borderSubtle}` }}>

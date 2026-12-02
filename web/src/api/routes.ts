@@ -89,6 +89,8 @@ export const API_ROUTES = {
     divisionExport: '/v1/reports/division-export/',
     auditLogs: '/v1/reports/audit-logs/',
     dropoutRisk: '/v1/reports/dropout-risk/',
+    dropoutRiskPdf: '/v1/reports/dropout-risk/pdf/',
+    loafingIncidentsPdf: '/v1/reports/loafing-incidents/pdf/',
     sdgImpact: '/v1/reports/sdg-impact/',
     systemStatus: '/v1/reports/system-status/',
   },
