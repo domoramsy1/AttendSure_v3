@@ -66,6 +66,17 @@ export interface BiometricProofResult {
 const ED25519_PRIVATE_KEY_PREFIX = 'attendsure_ed25519_priv_';
 const NO_LOCK_SETUP_MESSAGE =
   'No screen lock is set on this phone. Please go to your phone Settings -> Lock screen and set a PIN, Pattern, or Fingerprint first.';
+const SECURE_STORAGE_REQUIRED_MESSAGE =
+  'Secure device storage is required on this phone to protect your Time In security key. Please make sure your phone screen lock is turned on, restart AttendSure, and try again.';
+const SECURE_RANDOM_REQUIRED_MESSAGE =
+  'This phone could not create a secure random security key. Please update or reinstall AttendSure and try again.';
+
+class BiometricSecurityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BiometricSecurityError';
+  }
+}
 
 function sanitizeKeySegment(userId: string | number): string {
   const cleaned = String(userId ?? 'teacher')
@@ -171,58 +182,72 @@ export async function checkPhoneLockCapability(): Promise<PhoneLockCapability> {
 }
 
 /**
- * Loads or generates a per-teacher 32-byte Ed25519 private key inside SecureStore.
- * The private key never leaves the phone.
+ * Loads or generates a per-teacher 32-byte Ed25519 private key strictly inside SecureStore.
+ * Fails closed if secure device storage is unavailable — never saves private keys in plaintext AsyncStorage.
  */
 async function getOrCreateTeacherEd25519PrivateKey(
   userId: string | number
 ): Promise<Uint8Array> {
   const storeKey = `${ED25519_PRIVATE_KEY_PREFIX}${sanitizeKeySegment(userId)}`;
   const SecureStore = getSecureStore();
-
-  const existingSecure = SecureStore
-    ? await SecureStore.getItemAsync(storeKey).catch(() => null)
-    : null;
-  if (existingSecure) {
-    const decoded = hexToBytes(existingSecure);
-    if (decoded) return decoded;
+  if (!SecureStore) {
+    throw new BiometricSecurityError(SECURE_STORAGE_REQUIRED_MESSAGE);
   }
 
-  const existingFallback = await AsyncStorage.getItem(storeKey).catch(() => null);
-  if (existingFallback) {
-    const decoded = hexToBytes(existingFallback);
+  let existingSecure: string | null = null;
+  try {
+    existingSecure = await SecureStore.getItemAsync(storeKey);
+  } catch {
+    throw new BiometricSecurityError(SECURE_STORAGE_REQUIRED_MESSAGE);
+  }
+
+  if (existingSecure) {
+    const decoded = hexToBytes(existingSecure);
     if (decoded) {
-      // Upgrade into SecureStore when available
-      if (SecureStore) {
-        try {
-          await SecureStore.setItemAsync(storeKey, existingFallback, {
-            keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-          });
-          await AsyncStorage.removeItem(storeKey).catch(() => {});
-        } catch {}
-      }
+      // Remove any leftover plaintext copy from older app installs
+      await AsyncStorage.removeItem(storeKey).catch(() => {});
       return decoded;
     }
   }
 
-  const randomSeed = await Crypto.getRandomBytesAsync(32);
-  const seedHex = bytesToHex(randomSeed);
-
-  let savedToSecureStore = false;
-  if (SecureStore) {
-    try {
-      await SecureStore.setItemAsync(storeKey, seedHex, {
-        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-      });
-      savedToSecureStore = true;
-    } catch {
-      savedToSecureStore = false;
+  // One-time upgrade: migrate a legacy AsyncStorage key into SecureStore, or fail closed if SecureStore rejects it.
+  const existingLegacy = await AsyncStorage.getItem(storeKey).catch(() => null);
+  if (existingLegacy) {
+    const decoded = hexToBytes(existingLegacy);
+    if (decoded) {
+      try {
+        await SecureStore.setItemAsync(storeKey, existingLegacy, {
+          keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+        });
+      } catch {
+        throw new BiometricSecurityError(SECURE_STORAGE_REQUIRED_MESSAGE);
+      }
+      await AsyncStorage.removeItem(storeKey).catch(() => {});
+      return decoded;
     }
-  }
-  if (!savedToSecureStore) {
-    await AsyncStorage.setItem(storeKey, seedHex).catch(() => {});
+    await AsyncStorage.removeItem(storeKey).catch(() => {});
   }
 
+  let randomSeed: Uint8Array;
+  try {
+    randomSeed = await Crypto.getRandomBytesAsync(32);
+  } catch {
+    throw new BiometricSecurityError(SECURE_RANDOM_REQUIRED_MESSAGE);
+  }
+  if (!(randomSeed instanceof Uint8Array) || randomSeed.length !== 32) {
+    throw new BiometricSecurityError(SECURE_RANDOM_REQUIRED_MESSAGE);
+  }
+
+  const seedHex = bytesToHex(randomSeed);
+  try {
+    await SecureStore.setItemAsync(storeKey, seedHex, {
+      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+    });
+  } catch {
+    throw new BiometricSecurityError(SECURE_STORAGE_REQUIRED_MESSAGE);
+  }
+
+  await AsyncStorage.removeItem(storeKey).catch(() => {});
   return randomSeed;
 }
 
@@ -333,7 +358,13 @@ export async function verifyTeacherBiometricProof(
       proofHash: signatureHex.slice(0, 64),
       timestampMs,
     };
-  } catch {
+  } catch (err: unknown) {
+    if (err instanceof BiometricSecurityError && err.message) {
+      return {
+        ok: false,
+        error: err.message,
+      };
+    }
     return {
       ok: false,
       error: NO_LOCK_SETUP_MESSAGE,

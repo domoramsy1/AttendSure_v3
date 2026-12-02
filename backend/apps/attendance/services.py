@@ -59,6 +59,45 @@ def _parse_uuid(raw_val) -> uuid_lib.UUID | None:
         return None
 
 
+def _compute_daily_attendance_values(
+    class_records: list[ClassAttendance],
+    *,
+    recorder=None,
+) -> tuple[str, dt_time | None, int | None]:
+    """
+    Computes `(status, time_in, recorded_by_id)` from all ClassAttendance rows for a single
+    (enrollment_id, attendance_date) pair so single-student and bulk recomputes always agree.
+    """
+    recorder_id = getattr(recorder, "id", recorder)
+    present_or_late = [r for r in class_records if r.status in ("PRESENT", "LATE")]
+    if present_or_late:
+        present_or_late.sort(
+            key=lambda r: (
+                timezone.localtime(r.scanned_at) if r.scanned_at else timezone.now(),
+                (
+                    r.class_period.start_time
+                    if (r.class_period_id and r.class_period and r.class_period.start_time)
+                    else dt_time.max
+                ),
+                r.id,
+            )
+        )
+        earliest = present_or_late[0]
+        computed_status = earliest.status
+        computed_time_in = timezone.localtime(earliest.scanned_at).time() if earliest.scanned_at else None
+        computed_recorder_id = earliest.recorded_by_id or recorder_id
+    elif any(r.status == "EXCUSED" for r in class_records):
+        computed_status = "EXCUSED"
+        computed_time_in = None
+        computed_recorder_id = class_records[0].recorded_by_id or recorder_id
+    else:
+        computed_status = "ABSENT"
+        computed_time_in = None
+        computed_recorder_id = class_records[0].recorded_by_id or recorder_id
+
+    return computed_status, computed_time_in, computed_recorder_id
+
+
 def recompute_daily_attendance(
     *,
     enrollment_id: int,
@@ -89,31 +128,9 @@ def recompute_daily_attendance(
             existing.delete()
         return None
 
-    present_or_late = [r for r in class_records if r.status in ("PRESENT", "LATE")]
-    if present_or_late:
-        present_or_late.sort(
-            key=lambda r: (
-                timezone.localtime(r.scanned_at) if r.scanned_at else timezone.now(),
-                (
-                    r.class_period.start_time
-                    if (r.class_period_id and r.class_period and r.class_period.start_time)
-                    else dt_time.max
-                ),
-                r.id,
-            )
-        )
-        earliest = present_or_late[0]
-        computed_status = earliest.status
-        computed_time_in = timezone.localtime(earliest.scanned_at).time() if earliest.scanned_at else None
-        computed_recorder = earliest.recorded_by or recorder
-    elif any(r.status == "EXCUSED" for r in class_records):
-        computed_status = "EXCUSED"
-        computed_time_in = None
-        computed_recorder = class_records[0].recorded_by or recorder
-    else:
-        computed_status = "ABSENT"
-        computed_time_in = None
-        computed_recorder = class_records[0].recorded_by or recorder
+    computed_status, computed_time_in, computed_recorder_id = _compute_daily_attendance_values(
+        class_records, recorder=recorder
+    )
 
     if existing:
         update_fields = []
@@ -123,9 +140,9 @@ def recompute_daily_attendance(
         if existing.time_in != computed_time_in:
             existing.time_in = computed_time_in
             update_fields.append("time_in")
-        if computed_recorder and not existing.recorded_by_id:
-            existing.recorded_by = computed_recorder
-            update_fields.append("recorded_by")
+        if computed_recorder_id and not existing.recorded_by_id:
+            existing.recorded_by_id = computed_recorder_id
+            update_fields.append("recorded_by_id")
         if remarks and not existing.remarks:
             existing.remarks = remarks[:255]
             update_fields.append("remarks")
@@ -139,9 +156,105 @@ def recompute_daily_attendance(
         attendance_date=attendance_date,
         time_in=computed_time_in,
         status=computed_status,
-        recorded_by=computed_recorder,
+        recorded_by_id=computed_recorder_id,
         remarks=(remarks or "Attendance log")[:255],
     )
+
+
+def recompute_daily_attendance_bulk(
+    *,
+    enrollment_ids: list[int] | set[int],
+    attendance_date,
+    recorder=None,
+    remarks_by_enrollment: dict[int, str] | None = None,
+    default_remarks: str = "Attendance log",
+) -> None:
+    """
+    Recomputes DailyAttendance for a batch of enrollments on a single date in constant
+    O(1) SQL queries using bulk_create and bulk_update, matching recompute_daily_attendance().
+    """
+    unique_enr_ids = list(dict.fromkeys(enrollment_ids))
+    if not unique_enr_ids:
+        return
+
+    records_by_enr: dict[int, list[ClassAttendance]] = {eid: [] for eid in unique_enr_ids}
+    for row in (
+        ClassAttendance.objects.filter(
+            enrollment_id__in=unique_enr_ids,
+            attendance_date=attendance_date,
+        )
+        .select_related("class_period")
+        .order_by("scanned_at", "class_period__start_time", "id")
+    ):
+        records_by_enr.setdefault(row.enrollment_id, []).append(row)
+
+    existing_by_enr: dict[int, DailyAttendance] = {
+        da.enrollment_id: da
+        for da in DailyAttendance.objects.filter(
+            enrollment_id__in=unique_enr_ids,
+            attendance_date=attendance_date,
+        )
+    }
+
+    now = timezone.now()
+    remarks_map = remarks_by_enrollment or {}
+    to_create: list[DailyAttendance] = []
+    to_update: list[DailyAttendance] = []
+    to_delete_ids: list[int] = []
+
+    for eid in unique_enr_ids:
+        class_records = records_by_enr.get(eid) or []
+        existing = existing_by_enr.get(eid)
+
+        if not class_records:
+            if existing:
+                to_delete_ids.append(existing.id)
+            continue
+
+        computed_status, computed_time_in, computed_recorder_id = _compute_daily_attendance_values(
+            class_records, recorder=recorder
+        )
+        specific_remark = remarks_map.get(eid)
+        row_remark = (specific_remark or default_remarks or "Attendance log")[:255]
+
+        if existing:
+            changed = False
+            if existing.status != computed_status:
+                existing.status = computed_status
+                changed = True
+            if existing.time_in != computed_time_in:
+                existing.time_in = computed_time_in
+                changed = True
+            if computed_recorder_id and not existing.recorded_by_id:
+                existing.recorded_by_id = computed_recorder_id
+                changed = True
+            if specific_remark and not existing.remarks:
+                existing.remarks = row_remark
+                changed = True
+            if changed:
+                existing.updated_at = now
+                to_update.append(existing)
+        else:
+            to_create.append(
+                DailyAttendance(
+                    enrollment_id=eid,
+                    attendance_date=attendance_date,
+                    time_in=computed_time_in,
+                    status=computed_status,
+                    recorded_by_id=computed_recorder_id,
+                    remarks=row_remark,
+                )
+            )
+
+    if to_delete_ids:
+        DailyAttendance.objects.filter(id__in=to_delete_ids).delete()
+    if to_create:
+        DailyAttendance.objects.bulk_create(to_create, ignore_conflicts=True)
+    if to_update:
+        DailyAttendance.objects.bulk_update(
+            to_update,
+            ["status", "time_in", "recorded_by_id", "remarks", "updated_at"],
+        )
 
 
 @transaction.atomic
@@ -1099,13 +1212,19 @@ def mark_unscanned_students_absent(
 
     ClassAttendance.objects.bulk_create(new_rows, ignore_conflicts=True)
 
-    for eid in unscanned_enr_ids:
-        recompute_daily_attendance(
-            enrollment_id=eid,
-            attendance_date=target_date,
-            recorder=recorder,
-            remarks="Marked absent (unscanned)" if eid not in excused_enr_ids else "Excused by active exit pass",
-        )
+    recompute_daily_attendance_bulk(
+        enrollment_ids=unscanned_enr_ids,
+        attendance_date=target_date,
+        recorder=recorder,
+        remarks_by_enrollment={
+            eid: (
+                "Excused by active exit pass"
+                if eid in excused_enr_ids
+                else "Marked absent (unscanned)"
+            )
+            for eid in unscanned_enr_ids
+        },
+    )
 
     adviser_uid = section.adviser.user_id if (section.adviser_id and section.adviser) else None
     _invalidate_live_attendance_caches(user_id=user.id, adviser_user_id=adviser_uid)

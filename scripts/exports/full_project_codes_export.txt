@@ -1,6 +1,6 @@
 ================================================================================
 ATTENDSURE - ATTENDSURE_V3 STRUCTURE & SOURCE CODE EXPORT
-Generated   : 2026-12-02 10:49:00
+Generated   : 2026-12-02 11:36:32
 Project Root: D:\AttendSure_V3
 Target      : AttendSure_V3/ (Full Project)
 Summary     : 87 Folders, 411 Files, 130,045 Lines (4.60 MB)

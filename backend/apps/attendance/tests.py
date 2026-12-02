@@ -1425,3 +1425,219 @@ class WeekdayScheduleFilteringTests(APITestCase):
         )
         self.assertEqual(adviser_ok_res.status_code, 201, adviser_ok_res.data)
         self.assertEqual(adviser_ok_res.data["status"], "EXCUSED")
+
+
+class BulkAbsenceRecomputePerformanceTests(APITestCase):
+    """Verifies O(1) SQL count and status parity for bulk absence marking."""
+
+    def setUp(self):
+        cache.clear()
+        self.adviser_user = User.objects.create_user(
+            username="bulk_abs_adviser",
+            password="AttendSure2026!",
+            first_name="Elena",
+            last_name="Santos",
+        )
+        UserProfile.objects.create(user=self.adviser_user, role="TEACHER")
+        self.adviser = TeacherProfile.objects.create(
+            user=self.adviser_user,
+            employee_id="EMP-BULK-01",
+            can_handle_classes=True,
+        )
+        self.sy = SchoolYear.objects.create(
+            name="2026-2027",
+            start_date=date(2026, 6, 1),
+            end_date=date(2027, 3, 31),
+            is_active=True,
+        )
+        self.grade = GradeLevel.objects.create(level_number=9, code="G9", name="Grade 9")
+        self.subject_am = Subject.objects.create(code="ENG9", title="English 9", grade_level=self.grade)
+        self.subject_pm = Subject.objects.create(code="SCI9", title="Science 9", grade_level=self.grade)
+
+    def _build_section_with_students(self, name: str, count: int, lrn_prefix: str):
+        section = Section.objects.create(
+            school_year=self.sy,
+            grade_level=self.grade,
+            name=name,
+            adviser=self.adviser,
+        )
+        period_am = ClassPeriod.objects.create(
+            schedule_code=f"{name}-AM",
+            section=section,
+            subject=self.subject_am,
+            teacher=self.adviser,
+            day_of_week="ALL_WEEKDAYS",
+            start_time=time(7, 30),
+            end_time=time(8, 30),
+            is_active=True,
+        )
+        period_pm = ClassPeriod.objects.create(
+            schedule_code=f"{name}-PM",
+            section=section,
+            subject=self.subject_pm,
+            teacher=self.adviser,
+            day_of_week="ALL_WEEKDAYS",
+            start_time=time(9, 0),
+            end_time=time(10, 0),
+            is_active=True,
+        )
+        enrollments = []
+        for idx in range(count):
+            st = Student.objects.create(
+                lrn=f"{lrn_prefix}{idx:04d}",
+                first_name="Learner",
+                last_name=f"{name}{idx:02d}",
+                gender="Female" if idx % 2 == 0 else "Male",
+                birth_date=date(2011, 5, 10),
+                is_active=True,
+            )
+            enrollments.append(Enrollment.objects.create(student=st, section=section, status="ENROLLED"))
+        return section, period_am, period_pm, enrollments
+
+    def test_mark_unscanned_students_absent_uses_constant_queries_for_5_vs_40_students(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from apps.attendance.services import mark_unscanned_students_absent
+
+        _, _, period_small, _ = self._build_section_with_students("SmallSec", 5, "12790110")
+        _, _, period_large, _ = self._build_section_with_students("LargeSec", 40, "12790120")
+        target_day = timezone.localdate().isoformat()
+
+        # Warm up teacher resolution outside CaptureQueriesContext
+        with CaptureQueriesContext(connection) as ctx_small:
+            res_small = mark_unscanned_students_absent(
+                user=self.adviser_user,
+                period_id=period_small.id,
+                date_str=target_day,
+            )
+        self.assertEqual(res_small["marked_absent_count"], 5)
+
+        with CaptureQueriesContext(connection) as ctx_large:
+            res_large = mark_unscanned_students_absent(
+                user=self.adviser_user,
+                period_id=period_large.id,
+                date_str=target_day,
+            )
+        self.assertEqual(res_large["marked_absent_count"], 40)
+
+        # Constant O(1) SQL queries whether marking 5 or 40 students absent (zero N+1 growth)
+        self.assertLessEqual(len(ctx_large), len(ctx_small))
+        self.assertLessEqual(len(ctx_large), 15)
+
+    def test_bulk_absence_daily_recompute_matches_single_student_calculation(self):
+        from apps.attendance.services import (
+            mark_unscanned_students_absent,
+            recompute_daily_attendance,
+        )
+
+        _, period_am, period_pm, enrollments = self._build_section_with_students("ParitySec", 5, "12790130")
+        today = timezone.localdate()
+        tz = timezone.get_current_timezone()
+
+        # Enrollment 0: PRESENT in period 1 (should stay PRESENT with period 1 arrival time)
+        scan_present = timezone.make_aware(datetime.combine(today, time(7, 34)), tz)
+        ClassAttendance.objects.create(
+            enrollment=enrollments[0],
+            class_period=period_am,
+            attendance_date=today,
+            recorded_by=self.adviser,
+            status="PRESENT",
+            scanned_at=scan_present,
+        )
+        DailyAttendance.objects.create(
+            enrollment=enrollments[0],
+            attendance_date=today,
+            time_in=time(7, 34),
+            status="PRESENT",
+            recorded_by=self.adviser,
+        )
+
+        # Enrollment 1: LATE in period 1 (should stay LATE with period 1 arrival time)
+        scan_late = timezone.make_aware(datetime.combine(today, time(7, 52)), tz)
+        ClassAttendance.objects.create(
+            enrollment=enrollments[1],
+            class_period=period_am,
+            attendance_date=today,
+            recorded_by=self.adviser,
+            status="LATE",
+            scanned_at=scan_late,
+        )
+        DailyAttendance.objects.create(
+            enrollment=enrollments[1],
+            attendance_date=today,
+            time_in=time(7, 52),
+            status="LATE",
+            recorded_by=self.adviser,
+        )
+
+        # Enrollment 2: Active ExitPass covering period_pm (should become EXCUSED)
+        ExitPass.objects.create(
+            pass_number="EP-BULK-EXCUSED",
+            pass_scope="STUDENT",
+            enrollment=enrollments[2],
+            reason="Clinic visit",
+            issued_by=self.adviser_user,
+            issued_at=timezone.make_aware(datetime.combine(today, time(8, 45)), tz),
+            valid_until=timezone.make_aware(datetime.combine(today, time(10, 30)), tz),
+        )
+
+        # Enrollment 3: Had ABSENT in period 1 and now EXCUSED in period 2 -> DailyAttendance should upgrade to EXCUSED
+        ClassAttendance.objects.create(
+            enrollment=enrollments[3],
+            class_period=period_am,
+            attendance_date=today,
+            recorded_by=self.adviser,
+            status="ABSENT",
+            scanned_at=timezone.make_aware(datetime.combine(today, time(8, 10)), tz),
+        )
+        DailyAttendance.objects.create(
+            enrollment=enrollments[3],
+            attendance_date=today,
+            time_in=None,
+            status="ABSENT",
+            recorded_by=self.adviser,
+        )
+        ExitPass.objects.create(
+            pass_number="EP-BULK-UPGRADE",
+            pass_scope="STUDENT",
+            enrollment=enrollments[3],
+            reason="Guidance office",
+            issued_by=self.adviser_user,
+            issued_at=timezone.make_aware(datetime.combine(today, time(8, 50)), tz),
+            valid_until=timezone.make_aware(datetime.combine(today, time(10, 15)), tz),
+        )
+
+        # Enrollment 4: Completely unscanned, no exit pass -> ABSENT
+        res = mark_unscanned_students_absent(
+            user=self.adviser_user,
+            period_id=period_pm.id,
+            date_str=today.isoformat(),
+        )
+        self.assertEqual(res["marked_absent_count"], 3)
+        self.assertEqual(res["marked_excused_count"], 2)
+
+        bulk_snapshot = {
+            da.enrollment_id: (da.status, da.time_in, da.recorded_by_id)
+            for da in DailyAttendance.objects.filter(
+                enrollment_id__in=[e.id for e in enrollments],
+                attendance_date=today,
+            )
+        }
+        self.assertEqual(bulk_snapshot[enrollments[0].id][:2], ("PRESENT", time(7, 34)))
+        self.assertEqual(bulk_snapshot[enrollments[1].id][:2], ("LATE", time(7, 52)))
+        self.assertEqual(bulk_snapshot[enrollments[2].id][:2], ("EXCUSED", None))
+        self.assertEqual(bulk_snapshot[enrollments[3].id][:2], ("EXCUSED", None))
+        self.assertEqual(bulk_snapshot[enrollments[4].id][:2], ("ABSENT", None))
+
+        # Re-run single-student recompute_daily_attendance() for each enrollment and assert exact parity
+        for enr in enrollments:
+            single = recompute_daily_attendance(
+                enrollment_id=enr.id,
+                attendance_date=today,
+                recorder=self.adviser,
+            )
+            self.assertIsNotNone(single)
+            self.assertEqual(
+                (single.status, single.time_in, single.recorded_by_id),
+                bulk_snapshot[enr.id],
+            )

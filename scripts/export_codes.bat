@@ -23,7 +23,7 @@ EXPORT_DIR = SCRIPTS_DIR / "exports"
 IGNORED_DIRS = {
     ".git", ".idea", ".vscode", ".expo", ".next", ".turbo", "__pycache__",
     "venv", ".venv", "env", "node_modules", "_legacy_backup", "_archived_legacy",
-    "staticfiles", "media", "logs", "exports", "results", "dist", "build", "coverage",
+    "staticfiles", "media", "logs", "exports", "results", "dist", "build", "release", "coverage",
 }
 
 IGNORED_FILES = {

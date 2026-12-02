@@ -23,6 +23,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAuth } from '../context/AuthContext';
 import { useThemeMode } from '../context/ThemeContext';
 import { AttendSureLogo } from '../branding/BrandLogos';
+import ServerConfigModal from '../components/ServerConfigModal';
 import { cleanText, getFriendlyErrorMessage } from '../constants/theme';
 import { apiClient } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
@@ -159,10 +160,13 @@ export const LoginScreen: React.FC = () => {
   const [school, setSchool] = useState<PublicSchoolBranding | null>(null);
   const [serverBase, setServerBase] = useState('');
   const [logoError, setLogoError] = useState(false);
+  const [serverModalVisible, setServerModalVisible] = useState(false);
 
   const passwordRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
   const attemptsRef = useRef(0);
   const lockedUntilRef = useRef(0);
+  const adminTapCountRef = useRef(0);
+  const adminTapWindowStartRef = useRef(0);
   const isMountedRef = useRef(true);
   const isSubmittingRef = useRef(false);
   const brandingAbortRef = useRef<AbortController | null>(null);
@@ -287,6 +291,21 @@ export const LoginScreen: React.FC = () => {
     }
   };
 
+  const handleAdminLogoTap = useCallback(() => {
+    const now = Date.now();
+    if (now - adminTapWindowStartRef.current > 3000) {
+      adminTapWindowStartRef.current = now;
+      adminTapCountRef.current = 1;
+      return;
+    }
+    adminTapCountRef.current += 1;
+    if (adminTapCountRef.current >= 7) {
+      adminTapCountRef.current = 0;
+      adminTapWindowStartRef.current = 0;
+      setServerModalVisible(true);
+    }
+  }, []);
+
   const safeLogoUrl = resolveMediaUrl(school?.school_logo || school?.left_logo, serverBase);
   const brandName = school?.school_name ? cleanText(school.school_name, 120) : 'AttendSure';
 
@@ -305,7 +324,9 @@ export const LoginScreen: React.FC = () => {
         >
           {/* School Brand Header */}
           <View style={styles.brandBlock}>
-            <View
+            <TouchableOpacity
+              activeOpacity={1}
+              onPress={handleAdminLogoTap}
               style={[
                 styles.logoBadge,
                 {
@@ -326,7 +347,7 @@ export const LoginScreen: React.FC = () => {
               ) : (
                 <AttendSureLogo size={76} style={{ borderWidth: 0 }} />
               )}
-            </View>
+            </TouchableOpacity>
             <Text style={[styles.brandName, { color: palette.textPrimary }]}>{brandName}</Text>
           </View>
 
@@ -450,6 +471,16 @@ export const LoginScreen: React.FC = () => {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      <ServerConfigModal
+        visible={serverModalVisible}
+        onClose={() => setServerModalVisible(false)}
+        onSaved={(nextUrl) => {
+          setServerBase(nextUrl);
+          setLogoError(false);
+          void loadSchoolBranding();
+        }}
+      />
     </SafeAreaView>
   );
 };

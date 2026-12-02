@@ -1203,3 +1203,303 @@ class PerformanceBoundedQueryTests(APITestCase):
         self.assertEqual(first_students, second_students)
         roles = set(UserProfile.objects.values_list("role", flat=True))
         self.assertTrue(roles.issubset({"ADMIN", "PRINCIPAL", "DEPT_HEAD", "TEACHER"}))
+
+
+class SharedWifiLoginThrottleAndCacheTests(APITestCase):
+    """Verifies shared school Wi-Fi login throttling and atomic multi-worker cache helpers."""
+
+    def setUp(self):
+        cache.clear()
+        self.dept, _ = Department.objects.get_or_create(code="GEN", defaults={"name": "General"})
+        self.pos, _ = PositionTitle.objects.get_or_create(title="Teacher I")
+
+    def _create_teacher(self, idx: int) -> tuple[User, str]:
+        username = f"wifi_teacher_{idx:02d}"
+        password = f"TeacherPass{idx:02d}!"
+        user = User.objects.create_user(
+            username=username,
+            password=password,
+            first_name="Teacher",
+            last_name=f"Member{idx:02d}",
+            email=f"{username}@school.edu.ph",
+        )
+        UserProfile.objects.create(user=user, role="TEACHER")
+        TeacherProfile.objects.create(
+            user=user,
+            employee_id=f"EMP-WIFI-{idx:03d}",
+            department=self.dept,
+            position=self.pos,
+            can_handle_classes=True,
+        )
+        return user, password
+
+    def test_shared_wifi_allows_18_distinct_teachers_from_same_ip_without_429(self):
+        teachers = [self._create_teacher(i) for i in range(1, 19)]
+        for user, password in teachers:
+            res = self.client.post(
+                "/api/v1/accounts/login/",
+                {"username": user.username, "password": password},
+                format="json",
+                REMOTE_ADDR="192.168.50.10",
+            )
+            self.assertEqual(
+                res.status_code,
+                200,
+                f"Expected HTTP 200 for {user.username} on shared Wi-Fi, got {res.status_code}: {res.data}",
+            )
+            self.assertIn("access", res.data)
+
+    def test_repeated_failed_attempts_for_single_username_are_throttled_independently(self):
+        other_user, other_password = self._create_teacher(99)
+        shared_ip = "192.168.50.25"
+
+        # 10 failed attempts against the same normalized username (mixed casing/whitespace)
+        variants = [
+            "missing_target_user",
+            "MISSING_TARGET_USER",
+            "  missing_target_user  ",
+            "Missing_Target_User",
+        ]
+        for attempt in range(10):
+            res = self.client.post(
+                "/api/v1/accounts/login/",
+                {"username": variants[attempt % len(variants)], "password": f"Wrong{attempt}!"},
+                format="json",
+                REMOTE_ADDR=shared_ip,
+            )
+            self.assertEqual(res.status_code, 401)
+
+        # 11th attempt against that same username from the same IP hits HTTP 429
+        throttled_res = self.client.post(
+            "/api/v1/accounts/login/",
+            {"username": "missing_target_user", "password": "WrongAgain!"},
+            format="json",
+            REMOTE_ADDR=shared_ip,
+        )
+        self.assertEqual(throttled_res.status_code, 429)
+
+        # Another teacher on the exact same school Wi-Fi IP can still sign in cleanly
+        other_res = self.client.post(
+            "/api/v1/accounts/login/",
+            {"username": other_user.username, "password": other_password},
+            format="json",
+            REMOTE_ADDR=shared_ip,
+        )
+        self.assertEqual(other_res.status_code, 200)
+
+    def test_login_ip_safety_net_ceiling_triggers_when_ip_flooded(self):
+        from django.conf import settings as django_settings
+
+        tight_rates = dict(django_settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"])
+        tight_rates["login_ip"] = "4/minute"
+        custom_drf = dict(django_settings.REST_FRAMEWORK)
+        custom_drf["DEFAULT_THROTTLE_RATES"] = tight_rates
+
+        with override_settings(REST_FRAMEWORK=custom_drf):
+            cache.clear()
+            for idx in range(4):
+                res = self.client.post(
+                    "/api/v1/accounts/login/",
+                    {"username": f"flood_probe_{idx}", "password": "BadPassword!"},
+                    format="json",
+                    REMOTE_ADDR="192.168.50.77",
+                )
+                self.assertEqual(res.status_code, 401)
+
+            blocked = self.client.post(
+                "/api/v1/accounts/login/",
+                {"username": "flood_probe_5", "password": "BadPassword!"},
+                format="json",
+                REMOTE_ADDR="192.168.50.77",
+            )
+            self.assertEqual(blocked.status_code, 429)
+
+    def test_bump_cache_version_increments_atomically_without_process_local_lock(self):
+        from unittest import mock
+        import common.cache_utils as cache_utils
+
+        self.assertFalse(hasattr(cache_utils, "_VERSION_LOCK"))
+
+        cache.clear()
+        with mock.patch.object(cache, "get", wraps=cache.get) as spy_get:
+            with mock.patch.object(cache, "incr", wraps=cache.incr) as spy_incr:
+                with mock.patch.object(cache, "add", wraps=cache.add) as spy_add:
+                    cache_utils.bump_cache_version("attendance")
+                    self.assertEqual(cache.get("attendsure:ver:attendance"), 2)
+                    self.assertGreaterEqual(spy_add.call_count, 1)
+                    self.assertGreaterEqual(spy_incr.call_count, 1)
+
+                    # Existing key increments purely via cache.incr() without reading via cache.get()
+                    spy_get.reset_mock()
+                    spy_add.reset_mock()
+                    cache_utils.bump_cache_version("attendance", "campus")
+                    self.assertEqual(spy_get.call_count, 0)
+                    self.assertEqual(cache.get("attendsure:ver:attendance"), 3)
+                    self.assertEqual(cache.get("attendsure:ver:campus"), 2)
+
+        # Corrupted non-integer value recovers cleanly and increments on subsequent bumps
+        cache.set("attendsure:ver:dtr", "not-a-number", timeout=None)
+        cache_utils.bump_cache_version("dtr")
+        self.assertEqual(cache.get("attendsure:ver:dtr"), 2)
+        cache_utils.bump_cache_version("dtr")
+        self.assertEqual(cache.get("attendsure:ver:dtr"), 3)
+
+    def test_shared_cache_system_check_warns_for_locmem_in_production_and_multi_worker(self):
+        from unittest import mock
+        from common.cache_utils import evaluate_shared_cache_warnings
+
+        locmem_caches = {
+            "default": {
+                "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+                "LOCATION": "test-locmem",
+            }
+        }
+        redis_caches = {
+            "default": {
+                "BACKEND": "django_redis.cache.RedisCache",
+                "LOCATION": "redis://127.0.0.1:6379/0",
+            }
+        }
+
+        with override_settings(DEBUG=False, CACHES=locmem_caches):
+            warnings = evaluate_shared_cache_warnings(ignore_test_argv=True)
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(warnings[0].id, "attendsure.W001")
+
+        with override_settings(DEBUG=True, CACHES=locmem_caches):
+            with mock.patch.dict("os.environ", {"WEB_CONCURRENCY": "4"}, clear=False):
+                warnings = evaluate_shared_cache_warnings(ignore_test_argv=True)
+                self.assertEqual(len(warnings), 1)
+                self.assertEqual(warnings[0].id, "attendsure.W001")
+
+        with override_settings(DEBUG=False, CACHES=redis_caches):
+            self.assertEqual(evaluate_shared_cache_warnings(ignore_test_argv=True), [])
+
+        with override_settings(DEBUG=True, CACHES=locmem_caches):
+            with mock.patch.dict(
+                "os.environ",
+                {"WEB_CONCURRENCY": "1", "GUNICORN_WORKERS": "", "UVICORN_WORKERS": "", "WORKERS": ""},
+                clear=False,
+            ):
+                self.assertEqual(evaluate_shared_cache_warnings(ignore_test_argv=True), [])
+
+
+class MediaFileCleanupTests(APITestCase):
+    """Verifies transaction-safe orphaned media cleanup on replace, clear, delete, and rollback."""
+
+    def test_replacing_clearing_deleting_and_rollback_preserve_transaction_safety(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from common.media_cleanup import safe_delete_unreferenced_media_file
+
+        with tempfile.TemporaryDirectory() as tmp_media_root:
+            with override_settings(MEDIA_ROOT=tmp_media_root):
+                root = Path(tmp_media_root)
+                png_bytes = _make_valid_png_bytes()
+
+                # 1. Student portrait: replace deletes old file after commit; rollback keeps current file
+                student = Student.objects.create(
+                    lrn="127901279001",
+                    first_name="Maya",
+                    last_name="Dizon",
+                    gender="Female",
+                    birth_date=date(2013, 4, 15),
+                )
+                with self.captureOnCommitCallbacks(execute=True):
+                    student.photo.save("old_student.png", SimpleUploadedFile("old.png", png_bytes, content_type="image/png"), save=True)
+                old_student_file = root / student.photo.name
+                self.assertTrue(old_student_file.is_file())
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    student.photo.save("new_student.png", SimpleUploadedFile("new.png", png_bytes, content_type="image/png"), save=True)
+                new_student_file = root / student.photo.name
+                self.assertFalse(old_student_file.exists(), "Replaced student portrait should be deleted after commit.")
+                self.assertTrue(new_student_file.is_file())
+
+                # Rollback while clearing student photo MUST keep new_student_file intact on disk
+                with self.assertRaises(RuntimeError):
+                    with self.captureOnCommitCallbacks(execute=True):
+                        with transaction.atomic():
+                            student.photo = None
+                            student.save(update_fields=["photo"])
+                            raise RuntimeError("Simulated rollback")
+                self.assertTrue(new_student_file.is_file(), "Rolled-back clear must keep uploaded file on disk.")
+
+                # Deleting parent Student removes its portrait after commit
+                student.refresh_from_db()
+                with self.captureOnCommitCallbacks(execute=True):
+                    student.delete()
+                self.assertFalse(new_student_file.exists(), "Deleted student's portrait should be cleaned up.")
+
+                # 2. Teacher portrait clear + SchoolSettings logo replacement (with shared logo guard)
+                teacher_user = User.objects.create_user(username="media_teacher", password="Password123!")
+                UserProfile.objects.create(user=teacher_user, role="TEACHER")
+                teacher = TeacherProfile.objects.create(user=teacher_user, employee_id="EMP-MEDIA-1")
+                with self.captureOnCommitCallbacks(execute=True):
+                    teacher.photo.save("t_portrait.png", SimpleUploadedFile("t.png", png_bytes, content_type="image/png"), save=True)
+                teacher_file = root / teacher.photo.name
+                self.assertTrue(teacher_file.is_file())
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    teacher.photo = None
+                    teacher.save(update_fields=["photo"])
+                self.assertFalse(teacher_file.exists(), "Cleared teacher portrait should be deleted after commit.")
+
+                logos_dir = root / "school_logos"
+                logos_dir.mkdir(parents=True, exist_ok=True)
+                shared_logo = logos_dir / "logo_shared.png"
+                unique_logo = logos_dir / "logo_unique.png"
+                shared_logo.write_bytes(png_bytes)
+                unique_logo.write_bytes(png_bytes)
+
+                school_settings = SchoolSettings.objects.create(
+                    school_id="309999",
+                    school_name="Media Cleanup High School",
+                    school_logo="/media/school_logos/logo_shared.png",
+                    left_logo="/media/school_logos/logo_shared.png",
+                    right_logo="/media/school_logos/logo_unique.png",
+                )
+                # Clearing school_logo must NOT delete shared_logo while left_logo still points to it
+                with self.captureOnCommitCallbacks(execute=True):
+                    school_settings.school_logo = None
+                    school_settings.right_logo = None
+                    school_settings.save()
+                self.assertTrue(shared_logo.is_file(), "Shared logo still referenced by left_logo must be kept.")
+                self.assertFalse(unique_logo.exists(), "Unreferenced right_logo should be deleted after commit.")
+
+                # 3. ExitPass attachment cleanup on delete
+                now = timezone.now()
+                ep = ExitPass.objects.create(
+                    pass_number="EP-MEDIA-1",
+                    pass_scope="TEACHER",
+                    teacher=teacher,
+                    reason="Official business",
+                    issued_by=teacher_user,
+                    issued_at=now,
+                    valid_until=now + timedelta(hours=1),
+                )
+                with self.captureOnCommitCallbacks(execute=True):
+                    ep.attachment.save("proof.pdf", SimpleUploadedFile("proof.pdf", b"%PDF-1.4 test", content_type="application/pdf"), save=True)
+                ep_file = root / ep.attachment.name
+                self.assertTrue(ep_file.is_file())
+
+                with self.captureOnCommitCallbacks(execute=True):
+                    ep.delete()
+                self.assertFalse(ep_file.exists(), "Deleted exit pass attachment should be cleaned up after commit.")
+
+                # 4. Path safety: default assets & paths escaping MEDIA_ROOT are never deleted
+                default_asset = root / "students" / "default_avatar.png"
+                default_asset.parent.mkdir(parents=True, exist_ok=True)
+                default_asset.write_bytes(png_bytes)
+                self.assertFalse(safe_delete_unreferenced_media_file("students/default_avatar.png"))
+                self.assertTrue(default_asset.is_file())
+
+                outside_file = Path(tmp_media_root).parent / f"outside_guard_{uuid.uuid4().hex}.txt"
+                outside_file.write_text("do not delete", encoding="utf-8")
+                try:
+                    self.assertFalse(safe_delete_unreferenced_media_file(f"../{outside_file.name}"))
+                    self.assertTrue(outside_file.is_file())
+                finally:
+                    if outside_file.exists():
+                        os.unlink(outside_file)

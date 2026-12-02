@@ -4,8 +4,13 @@
 /**
  * AttendSure Mobile - Live Campus Geofence, Phone Health Telemetry & Alert Monitor
  * Consumes the single shared TeacherDutyLocationContext so no duplicate GPS timers run.
- * Includes TEACHER_SIGNAL_LOST ("Teacher Phone Signal Lost") filtering and phone health indicators.
- * File: mobile/src/screens/GeofenceStatusScreen.tsx
+ *
+ * Sub-modules under `mobile/src/components/geofence/`:
+ * - `geofenceShared.ts`: types and distance/bearing helpers
+ * - `CampusRadarCard.tsx`: SVG boundary circle & live position radar
+ * - `CampusAlertsCard.tsx`: filterable campus alerts list & leader review tools
+ * - `LiveTeachersDirectoryCard.tsx`: live teacher status list & phone health badges
+ * - `EditBoundaryModal.tsx`: campus circle center, radius, and duty hours editor
  */
 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
@@ -17,60 +22,33 @@ import {
   TouchableOpacity,
   RefreshControl,
   ActivityIndicator,
-  Modal,
-  TextInput,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { Image } from 'expo-image';
-import Svg, { Circle, Line, Text as SvgText } from 'react-native-svg';
 import { apiClient } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
 import { useAuth } from '../context/AuthContext';
 import { useThemeMode } from '../context/ThemeContext';
 import { useTeacherDutyLocation } from '../context/TeacherDutyLocationContext';
-import { getFriendlyErrorMessage, isSafeUrl, type ThemePalette } from '../constants/theme';
+import { getFriendlyErrorMessage, type ThemePalette } from '../constants/theme';
 import { canEditGeofence, canResetBoundDevice, canResolveLoafing } from '../utils/permissions';
-import { formatScanTime, formatTime12h, formatTimeRange12h, toTimeInputValue } from '../utils/formatters';
+import { formatTimeRange12h, toTimeInputValue } from '../utils/formatters';
 import { confirmAction, showNotice } from '../utils/helpers';
-import {
-  formatBatteryLabel,
-  formatNetworkLabel,
-  getCampusAlertStatusLabel,
-  getCampusAlertTypeLabel,
-  MOBILE_ALERT_FILTER_OPTIONS,
-} from '../utils/alertLabels';
 import { getServerBaseUrl } from '../services/configService';
-import ChipRow from '../components/common/ChipRow';
 import type { TabType } from '../navigation/MainTabNavigator';
+import CampusRadarCard from '../components/geofence/CampusRadarCard';
+import CampusAlertsCard from '../components/geofence/CampusAlertsCard';
+import LiveTeachersDirectoryCard from '../components/geofence/LiveTeachersDirectoryCard';
+import EditBoundaryModal from '../components/geofence/EditBoundaryModal';
+import {
+  formatDistanceLabel,
+  type BoundaryFormState,
+  type LoafingAlertRow,
+  type StatusMeta,
+} from '../components/geofence/geofenceShared';
 
 interface GeofenceStatusScreenProps {
   onNavigate?: (tab: TabType) => void;
-}
-
-interface LoafingAlertRow {
-  id: number;
-  incident_type: string;
-  status: string;
-  person_name?: string;
-  detected_at: string;
-  detected_time?: string;
-  remarks?: string;
-}
-
-function bearingRadians(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const r1 = (lat1 * Math.PI) / 180.0;
-  const r2 = (lat2 * Math.PI) / 180.0;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180.0;
-  const y = Math.sin(dLon) * Math.cos(r2);
-  const x = Math.cos(r1) * Math.sin(r2) - Math.sin(r1) * Math.cos(r2) * Math.cos(dLon);
-  return Math.atan2(y, x);
-}
-
-function formatDistanceLabel(meters: number | null): string {
-  if (meters === null) return '—';
-  if (meters >= 1000) return `${(meters / 1000).toFixed(2)} km`;
-  return `${Math.round(meters)} m`;
 }
 
 export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNavigate }) => {
@@ -108,7 +86,7 @@ export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNa
   const [alertStatusFilter, setAlertStatusFilter] = useState<'ALL' | 'OPEN' | 'RESOLVED'>('OPEN');
   const [alertTypeFilter, setAlertTypeFilter] = useState<string>('ALL');
   const [reviewRemarksByAlert, setReviewRemarksByAlert] = useState<Record<number, string>>({});
-  const [boundaryForm, setBoundaryForm] = useState({
+  const [boundaryForm, setBoundaryForm] = useState<BoundaryFormState>({
     campus_name: '',
     latitude: '',
     longitude: '',
@@ -191,57 +169,7 @@ export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNa
     });
   }, [alerts, alertStatusFilter, alertTypeFilter]);
 
-  const radarGeometry = useMemo(() => {
-    const size = 276;
-    const cx = size / 2;
-    const cy = size / 2;
-    const boundaryRadiusPx = 98;
-    const radiusM = boundary?.radius_meters || 150;
-    const hasBoundary =
-      boundary?.latitude !== null &&
-      boundary?.latitude !== undefined &&
-      boundary?.longitude !== null &&
-      boundary?.longitude !== undefined;
-
-    let teacherX = cx;
-    let teacherY = cy;
-    let hasTeacherPoint = false;
-    let isInside = false;
-
-    if (hasBoundary && liveCoords && distanceMeters !== null) {
-      hasTeacherPoint = true;
-      const driftBuffer = Math.min(Math.max(accuracyMeters || 0, 0), 35);
-      isInside = distanceMeters <= radiusM + driftBuffer;
-      const angle = bearingRadians(
-        boundary!.latitude!,
-        boundary!.longitude!,
-        liveCoords.latitude,
-        liveCoords.longitude
-      );
-      const ratio = distanceMeters / Math.max(radiusM, 1);
-      const distPx = isInside
-        ? Math.min(boundaryRadiusPx - 10, ratio * (boundaryRadiusPx - 10))
-        : Math.min(
-            cx - 18,
-            boundaryRadiusPx + 14 + Math.min(14, Math.log10(Math.max(ratio, 1)) * 12)
-          );
-      teacherX = cx + Math.sin(angle) * distPx;
-      teacherY = cy - Math.cos(angle) * distPx;
-    }
-
-    return {
-      size,
-      cx,
-      cy,
-      boundaryRadiusPx,
-      hasTeacherPoint,
-      teacherX,
-      teacherY,
-      isInside,
-    };
-  }, [boundary, liveCoords, distanceMeters, accuracyMeters]);
-
-  const statusMeta = useMemo(() => {
+  const statusMeta = useMemo<StatusMeta>(() => {
     if (mockBlocked) {
       return { label: 'MOCK LOCATION ACTIVE', color: palette.danger, bg: palette.dangerLight };
     }
@@ -269,8 +197,14 @@ export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNa
   const openEditBoundaryModal = () => {
     setBoundaryForm({
       campus_name: boundary?.campus_name || 'Main School Campus',
-      latitude: boundary?.latitude !== null && boundary?.latitude !== undefined ? String(boundary.latitude) : '',
-      longitude: boundary?.longitude !== null && boundary?.longitude !== undefined ? String(boundary.longitude) : '',
+      latitude:
+        boundary?.latitude !== null && boundary?.latitude !== undefined
+          ? String(boundary.latitude)
+          : '',
+      longitude:
+        boundary?.longitude !== null && boundary?.longitude !== undefined
+          ? String(boundary.longitude)
+          : '',
       radius_meters: String(boundary?.radius_meters || 150),
       duty_start_time: boundary?.duty_start_time || '07:30',
       duty_end_time: boundary?.duty_end_time || '16:30',
@@ -430,194 +364,14 @@ export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNa
           </View>
         ) : null}
 
-        {/* Big Geofencing Circle & School Boundary Center Visual */}
-        <View style={styles.card}>
-          <View style={styles.cardRowBetween}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.cardLabel}>SCHOOL BOUNDARY CIRCLE &amp; CENTER</Text>
-              <Text style={styles.radarSubText}>
-                {boundary?.latitude !== null &&
-                boundary?.latitude !== undefined &&
-                boundary?.longitude !== null &&
-                boundary?.longitude !== undefined
-                  ? `Center: ${boundary.latitude.toFixed(5)}°, ${boundary.longitude.toFixed(5)}° • Radius: ${boundary.radius_meters}m`
-                  : 'Loading school center coordinates...'}
-              </Text>
-            </View>
-            <View style={[styles.statusBadge, { backgroundColor: statusMeta.bg }]}>
-              <Text style={[styles.statusBadgeText, { color: statusMeta.color }]}>
-                {statusMeta.label}
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.radarContainer}>
-            <Svg width={radarGeometry.size} height={radarGeometry.size}>
-              <Circle
-                cx={radarGeometry.cx}
-                cy={radarGeometry.cy}
-                r={radarGeometry.boundaryRadiusPx + 24}
-                fill="none"
-                stroke={palette.border}
-                strokeWidth={1}
-                strokeDasharray="4,5"
-              />
-              <Circle
-                cx={radarGeometry.cx}
-                cy={radarGeometry.cy}
-                r={radarGeometry.boundaryRadiusPx}
-                fill={palette.primarySoft}
-                fillOpacity={0.55}
-                stroke={palette.primary}
-                strokeWidth={3.5}
-              />
-              <Circle
-                cx={radarGeometry.cx}
-                cy={radarGeometry.cy}
-                r={radarGeometry.boundaryRadiusPx * 0.5}
-                fill="none"
-                stroke={palette.primary}
-                strokeOpacity={0.38}
-                strokeWidth={1.2}
-                strokeDasharray="5,5"
-              />
-              <Line
-                x1={radarGeometry.cx}
-                y1={radarGeometry.cy - radarGeometry.boundaryRadiusPx}
-                x2={radarGeometry.cx}
-                y2={radarGeometry.cy + radarGeometry.boundaryRadiusPx}
-                stroke={palette.primary}
-                strokeOpacity={0.2}
-                strokeWidth={1}
-              />
-              <Line
-                x1={radarGeometry.cx - radarGeometry.boundaryRadiusPx}
-                y1={radarGeometry.cy}
-                x2={radarGeometry.cx + radarGeometry.boundaryRadiusPx}
-                y2={radarGeometry.cy}
-                stroke={palette.primary}
-                strokeOpacity={0.2}
-                strokeWidth={1}
-              />
-              <SvgText x={radarGeometry.cx} y={13} fill={palette.textMuted} fontSize={10} fontWeight="700" textAnchor="middle">
-                N
-              </SvgText>
-              <SvgText x={radarGeometry.cx} y={radarGeometry.size - 4} fill={palette.textMuted} fontSize={10} fontWeight="700" textAnchor="middle">
-                S
-              </SvgText>
-              <SvgText x={10} y={radarGeometry.cy + 3} fill={palette.textMuted} fontSize={10} fontWeight="700" textAnchor="middle">
-                W
-              </SvgText>
-              <SvgText x={radarGeometry.size - 10} y={radarGeometry.cy + 3} fill={palette.textMuted} fontSize={10} fontWeight="700" textAnchor="middle">
-                E
-              </SvgText>
-              <SvgText
-                x={radarGeometry.cx}
-                y={radarGeometry.cy - radarGeometry.boundaryRadiusPx + 14}
-                fill={palette.primary}
-                fontSize={9.5}
-                fontWeight="800"
-                textAnchor="middle"
-              >
-                {`${boundary?.radius_meters ?? 150}m GEOFENCE`}
-              </SvgText>
-
-              {radarGeometry.hasTeacherPoint && (
-                <Line
-                  x1={radarGeometry.cx}
-                  y1={radarGeometry.cy}
-                  x2={radarGeometry.teacherX}
-                  y2={radarGeometry.teacherY}
-                  stroke={
-                    radarGeometry.isInside
-                      ? palette.success
-                      : zoneStatus === 'LOAFING_ALERT'
-                        ? palette.danger
-                        : palette.warning
-                  }
-                  strokeWidth={2}
-                  strokeDasharray="4,4"
-                />
-              )}
-
-              <Circle cx={radarGeometry.cx} cy={radarGeometry.cy} r={17} fill={palette.primary} fillOpacity={0.18} />
-              <Circle
-                cx={radarGeometry.cx}
-                cy={radarGeometry.cy}
-                r={8}
-                fill={palette.primary}
-                stroke={palette.onPrimary}
-                strokeWidth={2.5}
-              />
-              <SvgText
-                x={radarGeometry.cx}
-                y={radarGeometry.cy + 27}
-                fill={palette.textPrimary}
-                fontSize={9}
-                fontWeight="800"
-                textAnchor="middle"
-              >
-                SCHOOL CENTER
-              </SvgText>
-
-              {radarGeometry.hasTeacherPoint && (
-                <>
-                  <Circle
-                    cx={radarGeometry.teacherX}
-                    cy={radarGeometry.teacherY}
-                    r={12}
-                    fill={
-                      radarGeometry.isInside
-                        ? palette.success
-                        : zoneStatus === 'LOAFING_ALERT'
-                          ? palette.danger
-                          : palette.warning
-                    }
-                    fillOpacity={0.25}
-                  />
-                  <Circle
-                    cx={radarGeometry.teacherX}
-                    cy={radarGeometry.teacherY}
-                    r={6.5}
-                    fill={
-                      radarGeometry.isInside
-                        ? palette.success
-                        : zoneStatus === 'LOAFING_ALERT'
-                          ? palette.danger
-                          : palette.warning
-                    }
-                    stroke={palette.onPrimary}
-                    strokeWidth={2}
-                  />
-                </>
-              )}
-            </Svg>
-          </View>
-
-          <View style={styles.radarLegendRow}>
-            <View style={styles.radarLegendItem}>
-              <View style={[styles.legendDot, { backgroundColor: palette.primary }]} />
-              <Text style={styles.radarLegendText}>School Boundary Center</Text>
-            </View>
-            <View style={styles.radarLegendItem}>
-              <View
-                style={[
-                  styles.legendDot,
-                  {
-                    backgroundColor: radarGeometry.isInside
-                      ? palette.success
-                      : zoneStatus === 'LOAFING_ALERT'
-                        ? palette.danger
-                        : palette.warning,
-                  },
-                ]}
-              />
-              <Text style={styles.radarLegendText}>
-                You ({formatDistanceLabel(distanceMeters)})
-              </Text>
-            </View>
-          </View>
-        </View>
+        <CampusRadarCard
+          boundary={boundary}
+          liveCoords={liveCoords}
+          distanceMeters={distanceMeters}
+          accuracyMeters={accuracyMeters}
+          zoneStatus={zoneStatus}
+          statusMeta={statusMeta}
+        />
 
         {/* Live Distance & Zone Card */}
         <View style={styles.card}>
@@ -703,411 +457,30 @@ export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNa
           )}
         </View>
 
-        {/* Campus Alerts Card with Status Filter, Type Filter, Run Audit & Review Notes */}
-        <View style={styles.card}>
-          <View style={styles.cardRowBetween}>
-            <Text style={styles.cardLabel}>
-              CAMPUS ALERTS ({filteredAlerts.length}
-              {alertTypeFilter !== 'ALL' || alertStatusFilter !== 'ALL' ? ` of ${alerts.length}` : ''})
-            </Text>
-            {allowResolveAlerts && (
-              <TouchableOpacity
-                style={[styles.auditRunBtn, runningAudit && { opacity: 0.65 }]}
-                onPress={() => void handleRunCampusAudit()}
-                disabled={runningAudit}
-                activeOpacity={0.85}
-              >
-                {runningAudit ? (
-                  <ActivityIndicator size="small" color={palette.onPrimary} />
-                ) : (
-                  <>
-                    <Ionicons name="shield-checkmark-outline" size={13} color={palette.onPrimary} />
-                    <Text style={styles.auditRunBtnText}>Run Campus Audit</Text>
-                  </>
-                )}
-              </TouchableOpacity>
-            )}
-          </View>
+        <CampusAlertsCard
+          alerts={alerts}
+          filteredAlerts={filteredAlerts}
+          alertStatusFilter={alertStatusFilter}
+          onChangeStatusFilter={setAlertStatusFilter}
+          alertTypeFilter={alertTypeFilter}
+          onChangeTypeFilter={setAlertTypeFilter}
+          allowResolveAlerts={allowResolveAlerts}
+          runningAudit={runningAudit}
+          onRunAudit={() => void handleRunCampusAudit()}
+          resolvingId={resolvingId}
+          reviewRemarksByAlert={reviewRemarksByAlert}
+          onChangeReviewRemarks={(id, val) =>
+            setReviewRemarksByAlert((prev) => ({ ...prev, [id]: val }))
+          }
+          onResolveAlert={(id, status) => void handleResolveAlert(id, status)}
+        />
 
-          <ChipRow<'ALL' | 'OPEN' | 'RESOLVED'>
-            options={[
-              { key: 'OPEN', label: 'Open' },
-              { key: 'RESOLVED', label: 'Resolved' },
-              { key: 'ALL', label: 'All Statuses' },
-            ]}
-            selected={alertStatusFilter}
-            onSelect={setAlertStatusFilter}
-          />
-
-          <ChipRow
-            options={MOBILE_ALERT_FILTER_OPTIONS.map((opt) => ({
-              key: opt.key,
-              label: opt.label,
-            }))}
-            selected={alertTypeFilter}
-            onSelect={setAlertTypeFilter}
-          />
-
-          {filteredAlerts.length === 0 ? (
-            <View style={styles.emptyBox}>
-              <Ionicons name="shield-checkmark-outline" size={28} color={palette.success} />
-              <Text style={styles.emptyText}>
-                {alertStatusFilter === 'OPEN' && alertTypeFilter === 'ALL'
-                  ? 'No open campus alerts right now.'
-                  : 'No alerts match this filter.'}
-              </Text>
-            </View>
-          ) : (
-            filteredAlerts.map((al) => {
-              const typeLabel = getCampusAlertTypeLabel(al.incident_type);
-              const statusLabel = getCampusAlertStatusLabel(al.status, al.incident_type);
-              const isSignalLost =
-                String(al.incident_type || '').toUpperCase() === 'TEACHER_SIGNAL_LOST';
-              const isOpen = String(al.status || 'OPEN').toUpperCase() === 'OPEN';
-              const badgeBg = !isOpen
-                ? palette.successLight
-                : isSignalLost
-                  ? palette.warningLight
-                  : palette.dangerLight;
-              const badgeText = !isOpen
-                ? palette.success
-                : isSignalLost
-                  ? palette.warning
-                  : palette.danger;
-
-              return (
-                <View
-                  key={String(al.id)}
-                  style={[styles.alertRow, { flexDirection: 'column', alignItems: 'stretch', gap: 8 }]}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.alertTitle}>{typeLabel}</Text>
-                      <Text style={styles.alertSub}>
-                        {al.person_name || 'Alert'} •{' '}
-                        {al.detected_time || formatScanTime(al.detected_at)}
-                      </Text>
-                      {al.remarks ? (
-                        <Text style={styles.alertRemarks} numberOfLines={3}>
-                          {al.remarks}
-                        </Text>
-                      ) : null}
-                    </View>
-                    <View style={[styles.statusBadge, { backgroundColor: badgeBg }]}>
-                      <Text style={[styles.statusBadgeText, { color: badgeText }]}>
-                        {statusLabel}
-                      </Text>
-                    </View>
-                  </View>
-                  {allowResolveAlerts && isOpen && (
-                    <View style={{ gap: 8 }}>
-                      <TextInput
-                        style={styles.reviewRemarksInput}
-                        value={reviewRemarksByAlert[al.id] || ''}
-                        onChangeText={(val) =>
-                          setReviewRemarksByAlert((prev) => ({ ...prev, [al.id]: val }))
-                        }
-                        placeholder="Optional review remarks..."
-                        placeholderTextColor={palette.textMuted}
-                        maxLength={240}
-                      />
-                      <View style={{ flexDirection: 'row', gap: 8 }}>
-                        <TouchableOpacity
-                          style={[
-                            styles.secondaryBtn,
-                            { height: 34, backgroundColor: palette.successLight, borderColor: palette.success },
-                          ]}
-                          disabled={resolvingId === al.id}
-                          onPress={() => void handleResolveAlert(al.id, 'EXCUSED')}
-                        >
-                          <Text style={[styles.secondaryBtnText, { color: palette.success }]}>
-                            Excuse
-                          </Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={[
-                            styles.secondaryBtn,
-                            { height: 34, backgroundColor: palette.dangerLight, borderColor: palette.danger },
-                          ]}
-                          disabled={resolvingId === al.id}
-                          onPress={() => void handleResolveAlert(al.id, 'CONFIRMED_LOAFING')}
-                        >
-                          <Text style={[styles.secondaryBtnText, { color: palette.danger }]}>
-                            Confirm
-                          </Text>
-                        </TouchableOpacity>
-                      </View>
-                    </View>
-                  )}
-                </View>
-              );
-            })
-          )}
-        </View>
-
-        {/* Live Teachers GPS Directory Card with Phone Health Indicators */}
-        {liveTeachers.length > 0 && (
-          <View style={styles.card}>
-            <Text style={styles.cardLabel}>LIVE TEACHERS ON CAMPUS ({liveTeachers.length})</Text>
-            {liveTeachers.map((t) => {
-              const rawImg = t.photo_url || t.photo || null;
-              const imgCandidate =
-                typeof rawImg === 'string' && rawImg.trim()
-                  ? rawImg.startsWith('http') || rawImg.startsWith('data:')
-                    ? rawImg.trim()
-                    : serverBase
-                      ? `${serverBase.replace(/\/+$/, '')}/${rawImg.replace(/^\/+/, '')}`
-                      : ''
-                  : '';
-              const avatarUri = isSafeUrl(imgCandidate) ? imgCandidate : null;
-              const isSignalLostRow = Boolean(
-                t.has_signal_lost ||
-                  t.status === 'SIGNAL_LOST' ||
-                  t.zone_status === 'SIGNAL_LOST'
-              );
-              const inside = !isSignalLostRow && Boolean(t.is_inside);
-              const isLoafingRow =
-                !isSignalLostRow &&
-                (t.zone_status === 'LOAFING_ALERT' || t.status === 'PERIMETER_BREACH');
-              const isAuthPassRow =
-                !isSignalLostRow &&
-                (t.zone_status === 'AUTHORIZED_OUTSIDE' || t.status === 'AUTHORIZED_LEAVE');
-              const isAwayOffDuty =
-                !isSignalLostRow &&
-                !inside &&
-                !isLoafingRow &&
-                !isAuthPassRow &&
-                t.latitude !== null &&
-                t.latitude !== undefined;
-              const badgeBg = isSignalLostRow
-                ? palette.warningLight
-                : inside
-                  ? palette.successLight
-                  : isLoafingRow
-                    ? palette.dangerLight
-                    : isAuthPassRow
-                      ? palette.infoLight
-                      : isAwayOffDuty
-                        ? palette.warningLight
-                        : palette.surfaceSubtle;
-              const badgeColor = isSignalLostRow
-                ? palette.warning
-                : inside
-                  ? palette.success
-                  : isLoafingRow
-                    ? palette.danger
-                    : isAuthPassRow
-                      ? palette.info
-                      : isAwayOffDuty
-                        ? palette.warning
-                        : palette.textMuted;
-              const friendlyStatus = isSignalLostRow
-                ? 'SIGNAL LOST'
-                : inside
-                  ? 'ON CAMPUS'
-                  : isLoafingRow
-                    ? 'OUTSIDE CAMPUS'
-                    : isAuthPassRow
-                      ? 'OFFICIAL EXIT PASS'
-                      : isAwayOffDuty
-                        ? 'OUTSIDE (OFF DUTY)'
-                        : 'OFF DUTY';
-
-              const hasPhoneHealth =
-                t.battery_percent !== null && t.battery_percent !== undefined
-                  ? true
-                  : Boolean(t.network_type && t.network_type !== 'UNKNOWN') ||
-                    t.is_gps_enabled === false;
-              const isLowBattery =
-                typeof t.battery_percent === 'number' && t.battery_percent <= 20;
-              const netCode = String(t.network_type || '').toUpperCase();
-              const netIcon: keyof typeof Ionicons.glyphMap =
-                netCode === 'WIFI'
-                  ? 'wifi-outline'
-                  : netCode === 'CELLULAR'
-                    ? 'cellular-outline'
-                    : netCode === 'NONE'
-                      ? 'cloud-offline-outline'
-                      : 'radio-outline';
-              const batteryIcon: keyof typeof Ionicons.glyphMap = t.is_charging
-                ? 'battery-charging-outline'
-                : isLowBattery
-                  ? 'battery-dead-outline'
-                  : 'battery-half-outline';
-
-              return (
-                <View key={String(t.teacher_id || t.id)} style={styles.teacherRowCard}>
-                  <View style={styles.teacherRowTop}>
-                    <View style={styles.teacherAvatarCircle}>
-                      {avatarUri ? (
-                        <Image
-                          source={{ uri: avatarUri }}
-                          style={{ width: '100%', height: '100%' }}
-                          contentFit="cover"
-                        />
-                      ) : (
-                        <Ionicons name="person" size={18} color={palette.primary} />
-                      )}
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.alertTitle} numberOfLines={1}>
-                        {t.teacher_name || t.full_name || 'Teacher'}
-                      </Text>
-                      <Text style={styles.alertSub}>
-                        {t.distance_meters !== null && t.distance_meters !== undefined
-                          ? `${formatDistanceLabel(t.distance_meters)} away • `
-                          : ''}
-                        {t.last_seen === 'No ping yet'
-                          ? 'Not checked in yet'
-                          : t.last_seen || 'Not checked in yet'}
-                        {t.is_online ? ' • Online' : ''}
-                      </Text>
-                    </View>
-                    <View style={{ alignItems: 'flex-end', gap: 4 }}>
-                      <View style={[styles.statusBadge, { backgroundColor: badgeBg }]}>
-                        <Text style={[styles.statusBadgeText, { color: badgeColor }]}>
-                          {friendlyStatus}
-                        </Text>
-                      </View>
-                      {allowResetPhone &&
-                        Boolean(t.has_bound_device || t.is_device_bound || t.bound_device_id) && (
-                          <TouchableOpacity
-                            onPress={() =>
-                              handleResetTeacherPhone(
-                                Number(t.teacher_id || t.id),
-                                String(t.teacher_name || t.full_name || 'Teacher')
-                              )
-                            }
-                          >
-                            <Text style={styles.resetPhoneText}>Reset Phone</Text>
-                          </TouchableOpacity>
-                        )}
-                    </View>
-                  </View>
-
-                  {/* Phone Health Indicators Row */}
-                  {(Boolean(t.is_clocked_in) || hasPhoneHealth) && (
-                    <View style={styles.healthPillRow}>
-                      {typeof t.battery_percent === 'number' && (
-                        <View
-                          style={[
-                            styles.healthPill,
-                            {
-                              backgroundColor: isLowBattery
-                                ? palette.dangerLight
-                                : t.is_charging
-                                  ? palette.successLight
-                                  : palette.surfaceSubtle,
-                              borderColor: isLowBattery ? palette.danger : palette.border,
-                            },
-                          ]}
-                        >
-                          <Ionicons
-                            name={batteryIcon}
-                            size={12}
-                            color={
-                              isLowBattery
-                                ? palette.danger
-                                : t.is_charging
-                                  ? palette.success
-                                  : palette.textSecondary
-                            }
-                          />
-                          <Text
-                            style={[
-                              styles.healthPillText,
-                              {
-                                color: isLowBattery
-                                  ? palette.danger
-                                  : t.is_charging
-                                    ? palette.success
-                                    : palette.textSecondary,
-                              },
-                            ]}
-                          >
-                            {formatBatteryLabel(t.battery_percent, t.is_charging)}
-                          </Text>
-                        </View>
-                      )}
-
-                      {t.network_type && t.network_type !== 'UNKNOWN' && (
-                        <View
-                          style={[
-                            styles.healthPill,
-                            {
-                              backgroundColor:
-                                netCode === 'NONE' ? palette.warningLight : palette.surfaceSubtle,
-                              borderColor: netCode === 'NONE' ? palette.warning : palette.border,
-                            },
-                          ]}
-                        >
-                          <Ionicons
-                            name={netIcon}
-                            size={12}
-                            color={netCode === 'NONE' ? palette.warning : palette.primary}
-                          />
-                          <Text
-                            style={[
-                              styles.healthPillText,
-                              {
-                                color:
-                                  netCode === 'NONE' ? palette.warning : palette.textSecondary,
-                              },
-                            ]}
-                          >
-                            {formatNetworkLabel(t.network_type)}
-                          </Text>
-                        </View>
-                      )}
-
-                      {typeof t.is_gps_enabled === 'boolean' && (
-                        <View
-                          style={[
-                            styles.healthPill,
-                            {
-                              backgroundColor: t.is_gps_enabled
-                                ? palette.successLight
-                                : palette.dangerLight,
-                              borderColor: t.is_gps_enabled ? palette.success : palette.danger,
-                            },
-                          ]}
-                        >
-                          <Ionicons
-                            name={t.is_gps_enabled ? 'location-outline' : 'location-sharp'}
-                            size={12}
-                            color={t.is_gps_enabled ? palette.success : palette.danger}
-                          />
-                          <Text
-                            style={[
-                              styles.healthPillText,
-                              { color: t.is_gps_enabled ? palette.success : palette.danger },
-                            ]}
-                          >
-                            {t.is_gps_enabled ? 'GPS On' : 'GPS Off'}
-                          </Text>
-                        </View>
-                      )}
-
-                      {t.is_low_power_mode === true && (
-                        <View
-                          style={[
-                            styles.healthPill,
-                            { backgroundColor: palette.warningLight, borderColor: palette.warning },
-                          ]}
-                        >
-                          <Ionicons name="leaf-outline" size={12} color={palette.warning} />
-                          <Text style={[styles.healthPillText, { color: palette.warning }]}>
-                            Battery Saver
-                          </Text>
-                        </View>
-                      )}
-                    </View>
-                  )}
-                </View>
-              );
-            })}
-          </View>
-        )}
+        <LiveTeachersDirectoryCard
+          liveTeachers={liveTeachers}
+          serverBase={serverBase}
+          allowResetPhone={allowResetPhone}
+          onResetTeacherPhone={handleResetTeacherPhone}
+        />
 
         {/* Campus Location Check History Card */}
         <View style={styles.card}>
@@ -1145,140 +518,15 @@ export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNa
         </View>
       </ScrollView>
 
-      {/* Edit Campus Boundary Modal (Admin & Principal) */}
-      <Modal
+      <EditBoundaryModal
         visible={editModalOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setEditModalOpen(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <ScrollView
-            style={{ maxHeight: '88%' }}
-            contentContainerStyle={{ justifyContent: 'center' }}
-          >
-            <View style={[styles.card, { borderColor: palette.borderStrong }]}>
-              <View style={styles.cardRowBetween}>
-                <Text style={[styles.alertTitle, { fontSize: fonts.lg }]}>
-                  Edit School Boundary Circle
-                </Text>
-                <TouchableOpacity onPress={() => setEditModalOpen(false)}>
-                  <Ionicons name="close" size={22} color={palette.textMuted} />
-                </TouchableOpacity>
-              </View>
-              <Text style={[styles.alertSub, { marginTop: 4 }]}>Campus Name</Text>
-              <TextInput
-                style={styles.modalInput}
-                value={boundaryForm.campus_name}
-                onChangeText={(v) => setBoundaryForm((p) => ({ ...p, campus_name: v }))}
-                placeholder="School Campus Name"
-                placeholderTextColor={palette.textMuted}
-              />
-              <Text style={[styles.alertSub, { marginTop: 6 }]}>Center Latitude (°N)</Text>
-              <TextInput
-                style={styles.modalInput}
-                keyboardType="decimal-pad"
-                value={boundaryForm.latitude}
-                onChangeText={(v) => setBoundaryForm((p) => ({ ...p, latitude: v }))}
-                placeholder="8.4858"
-                placeholderTextColor={palette.textMuted}
-              />
-              <Text style={[styles.alertSub, { marginTop: 6 }]}>Center Longitude (°E)</Text>
-              <TextInput
-                style={styles.modalInput}
-                keyboardType="decimal-pad"
-                value={boundaryForm.longitude}
-                onChangeText={(v) => setBoundaryForm((p) => ({ ...p, longitude: v }))}
-                placeholder="124.6567"
-                placeholderTextColor={palette.textMuted}
-              />
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.alertSub, { marginTop: 6 }]}>Radius (Meters)</Text>
-                  <TextInput
-                    style={styles.modalInput}
-                    keyboardType="number-pad"
-                    value={boundaryForm.radius_meters}
-                    onChangeText={(v) => setBoundaryForm((p) => ({ ...p, radius_meters: v }))}
-                    placeholder="150"
-                    placeholderTextColor={palette.textMuted}
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.alertSub, { marginTop: 6 }]}>Grace Minutes</Text>
-                  <TextInput
-                    style={styles.modalInput}
-                    keyboardType="number-pad"
-                    value={boundaryForm.loafing_grace_minutes}
-                    onChangeText={(v) =>
-                      setBoundaryForm((p) => ({
-                        ...p,
-                        loafing_grace_minutes: v.replace(/\D/g, ''),
-                      }))
-                    }
-                    placeholder="10"
-                    placeholderTextColor={palette.textMuted}
-                  />
-                </View>
-              </View>
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.alertSub, { marginTop: 6 }]}>Duty Start</Text>
-                  <TextInput
-                    style={styles.modalInput}
-                    value={boundaryForm.duty_start_time}
-                    onChangeText={(v) => setBoundaryForm((p) => ({ ...p, duty_start_time: v }))}
-                    placeholder="07:30 or 7:30 AM"
-                    placeholderTextColor={palette.textMuted}
-                  />
-                  <Text style={[styles.alertSub, { marginTop: 3 }]}>
-                    12-hr: {formatTime12h(boundaryForm.duty_start_time)}
-                  </Text>
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={[styles.alertSub, { marginTop: 6 }]}>Duty End</Text>
-                  <TextInput
-                    style={styles.modalInput}
-                    value={boundaryForm.duty_end_time}
-                    onChangeText={(v) => setBoundaryForm((p) => ({ ...p, duty_end_time: v }))}
-                    placeholder="16:30 or 4:30 PM"
-                    placeholderTextColor={palette.textMuted}
-                  />
-                  <Text style={[styles.alertSub, { marginTop: 3 }]}>
-                    12-hr: {formatTime12h(boundaryForm.duty_end_time)}
-                  </Text>
-                </View>
-              </View>
-              {liveCoords && (
-                <TouchableOpacity
-                  style={[styles.secondaryBtn, { marginTop: 8 }]}
-                  onPress={() =>
-                    setBoundaryForm((p) => ({
-                      ...p,
-                      latitude: liveCoords.latitude.toFixed(6),
-                      longitude: liveCoords.longitude.toFixed(6),
-                    }))
-                  }
-                >
-                  <Ionicons name="locate-outline" size={15} color={palette.primary} />
-                  <Text style={styles.secondaryBtnText}>Use My Current GPS as Center</Text>
-                </TouchableOpacity>
-              )}
-              <TouchableOpacity
-                style={[styles.primaryBtn, { marginTop: 10 }, savingBoundary && { opacity: 0.65 }]}
-                disabled={savingBoundary}
-                onPress={() => void handleSaveBoundary()}
-              >
-                {savingBoundary ? (
-                  <ActivityIndicator size="small" color={palette.onPrimary} />
-                ) : (
-                  <Text style={styles.primaryBtnText}>Save School Boundary</Text>
-                )}
-              </TouchableOpacity>
-            </View>
-          </ScrollView>
-        </View>
-      </Modal>
+        onClose={() => setEditModalOpen(false)}
+        boundaryForm={boundaryForm}
+        setBoundaryForm={setBoundaryForm}
+        liveCoords={liveCoords}
+        saving={savingBoundary}
+        onSave={() => void handleSaveBoundary()}
+      />
     </SafeAreaView>
   );
 };
@@ -1314,40 +562,6 @@ const createStyles = (palette: ThemePalette, fonts: ReturnType<typeof useThemeMo
       marginTop: 4,
     },
     scrollContent: { padding: 16, paddingBottom: 136, gap: 14 },
-    radarSubText: {
-      fontSize: fonts.xxs,
-      color: palette.textSecondary,
-      marginTop: 2,
-      fontWeight: fonts.weight.semibold,
-    },
-    radarContainer: {
-      alignItems: 'center',
-      justifyContent: 'center',
-      paddingVertical: 6,
-    },
-    radarLegendRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-around',
-      paddingTop: 8,
-      borderTopWidth: 1,
-      borderTopColor: palette.border,
-    },
-    radarLegendItem: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 6,
-    },
-    legendDot: {
-      width: 10,
-      height: 10,
-      borderRadius: 5,
-    },
-    radarLegendText: {
-      fontSize: fonts.xs,
-      color: palette.textSecondary,
-      fontWeight: fonts.weight.bold,
-    },
     errorBox: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -1464,11 +678,6 @@ const createStyles = (palette: ThemePalette, fonts: ReturnType<typeof useThemeMo
       fontWeight: fonts.weight.extrabold,
       color: palette.primary,
     },
-    emptyBox: {
-      alignItems: 'center',
-      paddingVertical: 16,
-      gap: 6,
-    },
     emptyText: {
       fontSize: fonts.xs,
       color: palette.textSecondary,
@@ -1491,95 +700,6 @@ const createStyles = (palette: ThemePalette, fonts: ReturnType<typeof useThemeMo
       fontSize: fonts.xs,
       color: palette.textSecondary,
       marginTop: 2,
-    },
-    alertRemarks: {
-      fontSize: fonts.xs,
-      color: palette.textMuted,
-      marginTop: 4,
-      lineHeight: 16,
-    },
-    auditRunBtn: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 4,
-      backgroundColor: palette.buttonBg,
-      paddingHorizontal: 10,
-      paddingVertical: 6,
-      borderRadius: 8,
-    },
-    auditRunBtnText: {
-      fontSize: fonts.xxs,
-      fontWeight: fonts.weight.extrabold,
-      color: palette.onPrimary,
-    },
-    reviewRemarksInput: {
-      backgroundColor: palette.surfaceSubtle,
-      borderWidth: 1,
-      borderColor: palette.borderStrong,
-      borderRadius: 8,
-      paddingHorizontal: 10,
-      height: 36,
-      fontSize: fonts.xs,
-      color: palette.textPrimary,
-    },
-    teacherRowCard: {
-      paddingVertical: 10,
-      borderTopWidth: 1,
-      borderTopColor: palette.border,
-      gap: 8,
-    },
-    teacherRowTop: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 10,
-    },
-    teacherAvatarCircle: {
-      width: 36,
-      height: 36,
-      borderRadius: 18,
-      backgroundColor: palette.primarySoft,
-      alignItems: 'center',
-      justifyContent: 'center',
-      overflow: 'hidden',
-    },
-    resetPhoneText: {
-      fontSize: fonts.xxs,
-      fontWeight: fonts.weight.bold,
-      color: palette.warning,
-    },
-    healthPillRow: {
-      flexDirection: 'row',
-      flexWrap: 'wrap',
-      gap: 6,
-      paddingLeft: 46,
-    },
-    healthPill: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 4,
-      paddingHorizontal: 8,
-      paddingVertical: 3,
-      borderRadius: 999,
-      borderWidth: 1,
-    },
-    healthPillText: {
-      fontSize: fonts.xxs,
-      fontWeight: fonts.weight.bold,
-    },
-    modalBackdrop: {
-      flex: 1,
-      backgroundColor: 'rgba(15, 23, 42, 0.65)',
-      justifyContent: 'center',
-      padding: 16,
-    },
-    modalInput: {
-      backgroundColor: palette.surfaceSubtle,
-      borderWidth: 1,
-      borderColor: palette.borderStrong,
-      borderRadius: 10,
-      paddingHorizontal: 12,
-      height: 42,
-      color: palette.textPrimary,
     },
   });
 

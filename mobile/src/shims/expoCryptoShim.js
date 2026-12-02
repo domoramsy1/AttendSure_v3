@@ -217,15 +217,8 @@ function decodeBase64ToBytes(b64) {
   return new Uint8Array(bytes);
 }
 
-let prngState = (Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0;
-
-function nextFallbackByte() {
-  prngState = (prngState + 0x9e3779b9) >>> 0;
-  let z = prngState ^ Math.floor(Math.random() * 0xffffffff);
-  z = Math.imul(z ^ (z >>> 16), 0x85ebca6b) >>> 0;
-  z = Math.imul(z ^ (z >>> 13), 0xc2b2ae35) >>> 0;
-  return (z ^ (z >>> 16)) & 0xff;
-}
+const SECURE_RANDOM_UNAVAILABLE_ERROR =
+  'Secure random generation is unavailable on this device. Native ExpoCrypto or Web Crypto getRandomValues is required.';
 
 export function getRandomValues(typedArray) {
   if (!typedArray || typeof typedArray.byteLength !== 'number') {
@@ -237,7 +230,7 @@ export function getRandomValues(typedArray) {
       nativeExpoCrypto.getRandomValues(typedArray);
       return typedArray;
     } catch {
-      // Fall through to WebCrypto / JS fallback
+      // Fall through to WebCrypto CSPRNG
     }
   }
 
@@ -249,15 +242,11 @@ export function getRandomValues(typedArray) {
     try {
       return globalThis.crypto.getRandomValues(typedArray);
     } catch {
-      // Fall through to JS fallback
+      // Fail closed below — never use Math.random() for cryptographic values
     }
   }
 
-  const byteView = new Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
-  for (let i = 0; i < byteView.length; i += 1) {
-    byteView[i] = nextFallbackByte();
-  }
-  return typedArray;
+  throw new Error(SECURE_RANDOM_UNAVAILABLE_ERROR);
 }
 
 export function getRandomBytes(byteCount) {
@@ -274,11 +263,20 @@ export async function getRandomBytesAsync(byteCount) {
   if (nativeExpoCrypto && typeof nativeExpoCrypto.getRandomBytesAsync === 'function') {
     try {
       const nativeResult = await nativeExpoCrypto.getRandomBytesAsync(size);
-      if (nativeResult instanceof Uint8Array) return nativeResult;
-      if (Array.isArray(nativeResult)) return new Uint8Array(nativeResult);
-      if (typeof nativeResult === 'string') return decodeBase64ToBytes(nativeResult).slice(0, size);
+      if (nativeResult instanceof Uint8Array && nativeResult.length >= size) {
+        return nativeResult.slice(0, size);
+      }
+      if (Array.isArray(nativeResult) && nativeResult.length >= size) {
+        return new Uint8Array(nativeResult.slice(0, size));
+      }
+      if (typeof nativeResult === 'string') {
+        const decoded = decodeBase64ToBytes(nativeResult);
+        if (decoded.length >= size) {
+          return decoded.slice(0, size);
+        }
+      }
     } catch {
-      // Fall back to getRandomBytes
+      // Fall back to getRandomBytes (which still requires a CSPRNG or throws)
     }
   }
   return getRandomBytes(size);

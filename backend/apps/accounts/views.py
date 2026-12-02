@@ -3,6 +3,7 @@
 
 # D:\AttendSure_V3\backend\apps\accounts\views.py
 from datetime import datetime, time as dt_time, timedelta
+import hashlib
 import re
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -12,18 +13,18 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.html import strip_tags
 from rest_framework import permissions, status, viewsets
-from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
-from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
+from rest_framework.settings import api_settings
+from rest_framework.throttling import SimpleRateThrottle, UserRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from common.audit import AuditedModelViewSet, record_audit_log
+from common.audit import AuditedModelViewSet, get_client_ip, record_audit_log
 from common.exceptions import AppError
 from common.time_utils import parse_local_date_bounds
 from common.permissions import (
@@ -63,8 +64,67 @@ from .services import (
 User = get_user_model()
 
 
-class LoginThrottle(AnonRateThrottle):
+def _extract_normalized_login_identifier(request) -> str:
+    """Normalizes the submitted login username/identifier for per-account rate limiting."""
+    raw_identifier = ""
+    try:
+        data = request.data
+        if hasattr(data, "get"):
+            raw_identifier = (
+                data.get("username")
+                or data.get("identifier")
+                or data.get("email")
+                or data.get("role")
+                or ""
+            )
+    except Exception:
+        raw_identifier = ""
+
+    cleaned = str(raw_identifier or "").strip()[:150]
+    if not cleaned:
+        return "__anonymous__"
+    normalized_phone = normalize_ph_phone(cleaned)
+    if normalized_phone:
+        return normalized_phone.lower()
+    return cleaned.lower()
+
+
+class LoginThrottle(SimpleRateThrottle):
+    """
+    Rate-limits sign-in attempts per (client IP, normalized username) pair so many
+    teachers sharing one school Wi-Fi IP can sign in together while keeping tight
+    brute-force protection on each individual account.
+    """
+
     scope = "login"
+
+    def get_rate(self):
+        return api_settings.DEFAULT_THROTTLE_RATES.get(self.scope)
+
+    def get_cache_key(self, request, view):
+        client_ip = get_client_ip(request) or self.get_ident(request)
+        identifier = _extract_normalized_login_identifier(request)
+        key_hash = hashlib.sha256(f"{client_ip}|{identifier}".encode("utf-8")).hexdigest()[:32]
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": key_hash,
+        }
+
+
+class LoginIPThrottle(SimpleRateThrottle):
+    """High safety-net per-IP ceiling across all usernames to stop flood attacks."""
+
+    scope = "login_ip"
+
+    def get_rate(self):
+        return api_settings.DEFAULT_THROTTLE_RATES.get(self.scope)
+
+    def get_cache_key(self, request, view):
+        client_ip = get_client_ip(request) or self.get_ident(request)
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": client_ip,
+        }
 
 
 class AccountWriteThrottle(UserRateThrottle):
@@ -82,7 +142,7 @@ def _is_judge_demo_enabled() -> bool:
 class LoginView(APIView):
     authentication_classes = []
     permission_classes = [permissions.AllowAny]
-    throttle_classes = [LoginThrottle]
+    throttle_classes = [LoginThrottle, LoginIPThrottle]
 
     def post(self, request):
         identifier = str(
@@ -205,7 +265,7 @@ class DemoLoginView(APIView):
     """Signs in an existing active staff account ONLY when DEBUG or ENABLE_JUDGE_DEMO is True."""
 
     permission_classes = [permissions.AllowAny]
-    throttle_classes = [LoginThrottle]
+    throttle_classes = [LoginThrottle, LoginIPThrottle]
 
     ROLE_MAP = {
         "ADMIN": ("demo_admin", ["ADMIN"]),
@@ -339,9 +399,6 @@ class ChangePasswordView(APIView):
                 [BlacklistedToken(token=ot) for ot in outstanding_tokens],
                 ignore_conflicts=True,
             )
-
-        # Clean up any legacy DRF token rows without creating new non-expiring tokens
-        Token.objects.filter(user_id=request.user.id).delete()
 
         # Issue fresh JWT tokens for the active session
         fresh_refresh = RefreshToken.for_user(request.user)

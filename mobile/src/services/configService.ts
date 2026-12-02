@@ -12,6 +12,27 @@ export const PRODUCTION_SERVER_URL = 'https://attendsure.tailfda8ed.ts.net';
 
 const DANGEROUS_SCHEME_RE = /^(javascript|data|file|vbscript|blob|about):/i;
 const ANY_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+const IPV4_LITERAL_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const FQDN_RE =
+  /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const PRIVATE_OR_LOCAL_SUFFIXES = [
+  '.local',
+  '.localhost',
+  '.internal',
+  '.lan',
+  '.home',
+  '.home.arpa',
+  '.arpa',
+  '.localdomain',
+  '.intranet',
+  '.corp',
+];
+
+export interface ServerUrlValidationResult {
+  ok: boolean;
+  normalized?: string;
+  error?: string;
+}
 
 function stripControlChars(value: string): string {
   return value.replace(/[\u0000-\u001F\u007F]/g, '').trim();
@@ -22,6 +43,124 @@ function normalizeAccidentalExpoUrl(raw: string): string {
   s = s.replace(/^https?:\/\/exp:\/\//i, 'http://').replace(/^exp:\/\//i, 'http://');
   s = s.replace(/:8081:8000$/i, ':8000');
   return s;
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host === 'exp' || host === '0.0.0.0') {
+    return true;
+  }
+  if (host.includes(':')) {
+    // Reject all raw IPv6 literals (loopback ::1, link-local fe80::, ULA fc00::/7, etc.) in production
+    return true;
+  }
+  if (IPV4_LITERAL_RE.test(host)) {
+    // Reject all raw IPv4 addresses in production (use a verified HTTPS domain name)
+    return true;
+  }
+  return PRIVATE_OR_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
+/**
+ * Strictly validates a production school server address:
+ * - HTTPS only (no plaintext HTTP)
+ * - Valid public domain name (no raw IP addresses, localhost, or private suffixes)
+ * - No embedded username/password, query string, hash, or unexpected path
+ */
+export function validateProductionServerUrl(rawUrl?: string | null): ServerUrlValidationResult {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return {
+      ok: false,
+      error: 'Please enter the school server web address starting with https://.',
+    };
+  }
+
+  const trimmed = stripControlChars(rawUrl);
+  if (!trimmed || /\s/.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'The school server address cannot be empty or contain spaces.',
+    };
+  }
+  if (DANGEROUS_SCHEME_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'That web address format is not allowed. Use an https:// school domain.',
+    };
+  }
+  if (!/^https:\/\//i.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'In production, the school server address must start with https://.',
+    };
+  }
+
+  const withoutApiSuffix = trimmed
+    .replace(/\/+$/, '')
+    .replace(/\/api(\/v1)?$/i, '')
+    .replace(/\/+$/, '');
+
+  let parsed: URL;
+  try {
+    parsed = new URL(withoutApiSuffix);
+  } catch {
+    return {
+      ok: false,
+      error: 'Please enter a valid HTTPS domain such as https://macasandig.attendsure.com.ph.',
+    };
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: 'In production, the school server address must use HTTPS.',
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: 'The server address cannot include a username or password.',
+    };
+  }
+  if (parsed.search || parsed.hash || (parsed.pathname && parsed.pathname !== '/')) {
+    return {
+      ok: false,
+      error: 'Enter only the main school server address (for example: https://macasandig.attendsure.com.ph).',
+    };
+  }
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!/^\d+$/.test(parsed.port) || portNum < 1 || portNum > 65535) {
+      return {
+        ok: false,
+        error: 'The port number in the server address is not valid.',
+      };
+    }
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (isPrivateOrLocalHostname(hostname)) {
+    return {
+      ok: false,
+      error: 'Local, private, or numeric IP addresses cannot be used in production. Enter a valid HTTPS domain.',
+    };
+  }
+  if (!FQDN_RE.test(hostname)) {
+    return {
+      ok: false,
+      error: 'Please enter a valid domain name such as https://macasandig.attendsure.com.ph.',
+    };
+  }
+
+  const normalizedPort = parsed.port && parsed.port !== '443' ? `:${parsed.port}` : '';
+  return {
+    ok: true,
+    normalized: `https://${hostname}${normalizedPort}`,
+  };
+}
+
+export function isValidProductionServerUrl(url?: string | null): boolean {
+  return validateProductionServerUrl(url).ok;
 }
 
 export function isValidServerUrl(url?: string | null): boolean {
@@ -90,18 +229,32 @@ function getConfiguredProductionUrl(): string {
     process.env.EXPO_PUBLIC_API_URL ||
     '';
 
-  if (envUrl && isValidServerUrl(envUrl)) {
-    const cleaned = cleanUrl(envUrl);
-    const isLocalOnly =
-      cleaned.includes('127.0.0.1') ||
-      cleaned.includes('localhost') ||
-      cleaned.includes('10.0.2.2');
-    if (!isLocalOnly || __DEV__) {
-      return cleaned;
+  if (envUrl) {
+    if (!__DEV__) {
+      const checked = validateProductionServerUrl(envUrl);
+      if (checked.ok && checked.normalized) {
+        return checked.normalized;
+      }
+    } else if (isValidServerUrl(envUrl)) {
+      return cleanUrl(envUrl);
     }
   }
 
   return PRODUCTION_SERVER_URL;
+}
+
+export function getDefaultProductionUrl(): string {
+  return getConfiguredProductionUrl();
+}
+
+export async function hasCustomServerOverride(): Promise<boolean> {
+  try {
+    const saved = await AsyncStorage.getItem(CUSTOM_SERVER_URL_KEY);
+    if (!saved) return false;
+    return __DEV__ ? isValidServerUrl(saved) : isValidProductionServerUrl(saved);
+  } catch {
+    return false;
+  }
 }
 
 export function getMetroHostIp(): string | null {
@@ -215,13 +368,28 @@ export async function purgeLegacySchoolCacheOnce(): Promise<void> {
 async function runServerDiscovery(): Promise<string> {
   await purgeLegacySchoolCacheOnce();
 
-  // Installed APK builds always use the locked school server address immediately
+  // Installed APK builds use a strictly validated custom HTTPS domain override if configured by an admin,
+  // otherwise they connect directly to EXPO_PUBLIC_API_BASE_URL or the fallback school server.
   if (!__DEV__) {
-    const lockedUrl = getConfiguredProductionUrl();
-    cachedUrl = lockedUrl;
+    try {
+      const customOverride = await AsyncStorage.getItem(CUSTOM_SERVER_URL_KEY);
+      if (customOverride) {
+        const checked = validateProductionServerUrl(customOverride);
+        if (checked.ok && checked.normalized) {
+          cachedUrl = checked.normalized;
+          lastCacheTime = Date.now();
+          AsyncStorage.setItem(SERVER_URL_STORAGE_KEY, checked.normalized).catch(() => {});
+          return checked.normalized;
+        }
+        await AsyncStorage.removeItem(CUSTOM_SERVER_URL_KEY).catch(() => {});
+      }
+    } catch {}
+
+    const defaultUrl = getConfiguredProductionUrl();
+    cachedUrl = defaultUrl;
     lastCacheTime = Date.now();
-    AsyncStorage.setItem(SERVER_URL_STORAGE_KEY, lockedUrl).catch(() => {});
-    return lockedUrl;
+    AsyncStorage.setItem(SERVER_URL_STORAGE_KEY, defaultUrl).catch(() => {});
+    return defaultUrl;
   }
 
   const candidates = getCandidateServers();
@@ -302,19 +470,29 @@ export async function getServerBaseUrl(): Promise<string> {
 }
 
 export async function setServerBaseUrl(newUrl: string): Promise<boolean> {
+  let normalized: string;
   if (!__DEV__) {
-    return false;
+    const validation = validateProductionServerUrl(newUrl);
+    if (!validation.ok || !validation.normalized) {
+      throw new Error(
+        validation.error ||
+          'Please enter a valid public HTTPS school server address (for example: https://macasandig.attendsure.com.ph).'
+      );
+    }
+    normalized = validation.normalized;
+  } else {
+    if (!isValidServerUrl(newUrl)) {
+      throw new Error('Please enter a valid web address starting with http:// or https://.');
+    }
+    normalized = cleanUrl(newUrl);
   }
-  if (!isValidServerUrl(newUrl)) {
-    throw new Error('Please enter a valid web address starting with http:// or https://.');
-  }
-  const cleaned = cleanUrl(newUrl);
+
   try {
     await AsyncStorage.multiSet([
-      [SERVER_URL_STORAGE_KEY, cleaned],
-      [CUSTOM_SERVER_URL_KEY, cleaned],
+      [SERVER_URL_STORAGE_KEY, normalized],
+      [CUSTOM_SERVER_URL_KEY, normalized],
     ]);
-    cachedUrl = cleaned;
+    cachedUrl = normalized;
     lastCacheTime = Date.now();
     return true;
   } catch {
@@ -339,15 +517,33 @@ export async function buildApiUrl(endpoint: string): Promise<string> {
 export async function testServerConnection(
   testUrl?: string
 ): Promise<{ ok: boolean; message: string; pingMs: number }> {
-  if (testUrl !== undefined && !isValidServerUrl(testUrl)) {
-    return {
-      ok: false,
-      message: 'Please enter a valid school server web address starting with http:// or https://.',
-      pingMs: 0,
-    };
+  let target: string;
+  if (testUrl !== undefined) {
+    if (!__DEV__) {
+      const checked = validateProductionServerUrl(testUrl);
+      if (!checked.ok || !checked.normalized) {
+        return {
+          ok: false,
+          message:
+            checked.error ||
+            'Please enter a valid HTTPS school server address (for example: https://macasandig.attendsure.com.ph).',
+          pingMs: 0,
+        };
+      }
+      target = checked.normalized;
+    } else {
+      if (!isValidServerUrl(testUrl)) {
+        return {
+          ok: false,
+          message: 'Please enter a valid school server web address starting with http:// or https://.',
+          pingMs: 0,
+        };
+      }
+      target = cleanUrl(testUrl);
+    }
+  } else {
+    target = cleanUrl(cachedUrl || getDefaultBaseUrl());
   }
-
-  const target = cleanUrl(testUrl || cachedUrl || getDefaultBaseUrl());
   const startTime = Date.now();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 3000);
@@ -392,6 +588,10 @@ export default {
   testServerConnection,
   buildApiUrl,
   isValidServerUrl,
+  isValidProductionServerUrl,
+  validateProductionServerUrl,
+  getDefaultProductionUrl,
+  hasCustomServerOverride,
   cleanUrl,
   sanitizeUrl,
   getDefaultBaseUrl,

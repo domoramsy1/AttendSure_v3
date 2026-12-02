@@ -805,3 +805,37 @@ class PrintPackApiTests(TestCase):
         bump_cache_version("school")
         refreshed = get_dashboard_overview(user=self.admin_user, request=req_tailscale)
         self.assertEqual(refreshed["total_students"], 4)
+
+    def test_sdg_impact_summary_labels_estimated_projections_clearly(self):
+        client = self._client(self.admin_user)
+        res = client.get("/api/v1/reports/sdg-impact/")
+        self.assertEqual(res.status_code, 200)
+        data = res.data
+
+        # Top-level transparency metadata is present and clearly explains assumptions
+        notes = data.get("estimation_notes")
+        self.assertIsInstance(notes, dict)
+        self.assertTrue(notes["contains_estimates"])
+        self.assertIn("estimate", notes["summary"].lower())
+        self.assertIn("teacher_hours_saved_monthly", notes["assumptions"])
+        self.assertIn("estimated_annual_savings_php", notes["assumptions"])
+
+        # Live database sections are explicitly marked non-estimated
+        sdg_metrics = data["sdg_metrics"]
+        self.assertFalse(sdg_metrics["sdg_4_quality_education"]["is_estimated"])
+        self.assertFalse(sdg_metrics["sdg_5_and_10_equality_and_inclusion"]["is_estimated"])
+        self.assertFalse(sdg_metrics["sdg_16_accountable_institutions"]["is_estimated"])
+
+        # Projection sections are explicitly marked estimated with field lists & plain-English notes
+        work = sdg_metrics["sdg_8_decent_work"]
+        self.assertTrue(work["is_estimated"])
+        self.assertIn("teacher_hours_saved_monthly", work["estimated_fields"])
+        self.assertIn("zero_hardware_capex_saved_usd", work["estimated_fields"])
+        self.assertTrue(work["estimation_note"])
+
+        climate = sdg_metrics["sdg_12_and_13_climate_and_sustainability"]
+        self.assertTrue(climate["is_estimated"])
+        self.assertIn("paper_sheets_saved", climate["estimated_fields"])
+        self.assertIn("estimated_annual_savings_php", climate["estimated_fields"])
+        self.assertIn("hardware_ewaste_avoided_kg", climate["estimated_fields"])
+        self.assertTrue(climate["estimation_note"])

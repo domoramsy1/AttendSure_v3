@@ -52,6 +52,7 @@ import {
 } from '../constants/theme';
 import ImageUploadField from '../components/common/ImageUploadField';
 import ChipRow from '../components/common/ChipRow';
+import ServerConfigModal from '../components/ServerConfigModal';
 import SchoolSetupSection, {
   type PrincipalCandidate,
   type SchoolFormState,
@@ -117,6 +118,7 @@ export const SettingsScreen: React.FC = () => {
   );
   const [saving, setSaving] = useState<boolean>(false);
   const [serverBase, setServerBase] = useState<string>('');
+  const [serverModalVisible, setServerModalVisible] = useState<boolean>(false);
   const [alarmsEnabled, setAlarmsEnabled] = useState<boolean>(true);
 
   // Personal Profile fields
@@ -956,6 +958,8 @@ export const SettingsScreen: React.FC = () => {
             healthStats={healthStats}
             maintBusy={maintBusy}
             onRunAction={(key) => void runMaintenanceAction(key)}
+            serverBase={serverBase}
+            onOpenServerConfig={() => setServerModalVisible(true)}
           />
         )}
 
@@ -972,6 +976,14 @@ export const SettingsScreen: React.FC = () => {
           />
         )}
       </ScrollView>
+
+      {allowSchoolSetup ? (
+        <ServerConfigModal
+          visible={serverModalVisible}
+          onClose={() => setServerModalVisible(false)}
+          onSaved={(nextUrl) => setServerBase(nextUrl)}
+        />
+      ) : null}
     </View>
   );
 };

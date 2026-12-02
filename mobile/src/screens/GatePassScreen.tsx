@@ -5,13 +5,10 @@
  * AttendSure Mobile - Authorized Exit Passes & Official Locator Slips (100% Web Parity)
  * File: mobile/src/screens/GatePassScreen.tsx
  *
- * - Parents submit a physical hardcopy excuse letter to the school; the student's class
- *   adviser or a school leader reviews it, optionally attaches a photo/scan/PDF of that
- *   hardcopy as proof, and issues the Student Exit Pass.
- * - Teacher Official Locator Slips requested by non-leaders start as PENDING_APPROVAL until
- *   approved by a school leader (Admin, Principal, or Department Head).
- * - Supports Camera Photo, Gallery Image, and Document/File Picker (PDF or Image, <= 2 MB),
- *   proof replacement/removal (clear_proof=true), image preview vs PDF document card + Open.
+ * Sub-modules under `mobile/src/components/gatepass/`:
+ * - `gatePassShared.ts`: types, constants, and file/status helpers
+ * - `GatePassIssueModal.tsx`: create/edit pass form and proof picker modal
+ * - `GatePassDetailModal.tsx`: QR pass slip details and lifecycle actions modal
  */
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
@@ -22,18 +19,14 @@ import {
   FlatList,
   TouchableOpacity,
   RefreshControl,
-  Modal,
   TextInput,
   ActivityIndicator,
-  ScrollView,
   Platform,
   Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { Image } from 'expo-image';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import QRCode from 'react-native-qrcode-svg';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import { apiClient } from '../api/client';
@@ -44,163 +37,40 @@ import {
   cleanText,
   getFriendlyErrorMessage,
   isSafeUrl,
-  QR_COLORS,
   type ThemePalette,
 } from '../constants/theme';
 import { canApproveOrCancelLocatorSlip, canIssueStudentExitPass } from '../utils/permissions';
-import { formatDateTime12h, formatTime12h } from '../utils/formatters';
+import { formatTime12h } from '../utils/formatters';
 import { confirmAction, isCanceledError, resolveMediaUrl, showNotice } from '../utils/helpers';
 import { getServerBaseUrl } from '../services/configService';
 import ChipRow from '../components/common/ChipRow';
+import GatePassIssueModal from '../components/gatepass/GatePassIssueModal';
+import GatePassDetailModal from '../components/gatepass/GatePassDetailModal';
+import {
+  ALLOWED_PROOF_EXTENSIONS,
+  ALLOWED_PROOF_MIMES,
+  MAX_PROOF_BYTES,
+  PASSES_CACHE_KEY,
+  STATUS_FILTER_OPTIONS,
+  STUDENT_PASS_TYPES,
+  TEACHER_PASS_TYPES,
+  estimateBase64Bytes,
+  formatPassStatusLabel,
+  getLowerExtension,
+  isPdfReference,
+  readFileAsDataUrlWeb,
+  type ExitPassItem,
+  type GatePassFormState,
+  type PendingProofSelection,
+  type StudentChoice,
+  type TeacherChoice,
+} from '../components/gatepass/gatePassShared';
 
-const PASSES_CACHE_KEY = 'attendsure_cached_exit_passes_v5';
-const MAX_PROOF_BYTES = 2 * 1024 * 1024;
-const ALLOWED_PROOF_EXTENSIONS = new Set(['.pdf', '.jpg', '.jpeg', '.png', '.webp']);
-const ALLOWED_PROOF_MIMES = new Set([
-  'application/pdf',
-  'image/jpeg',
-  'image/jpg',
-  'image/png',
-  'image/webp',
-]);
-
-export interface ExitPassItem {
-  id: number;
-  pass_number: string;
-  pass_scope: 'STUDENT' | 'TEACHER';
-  student?: number | null;
-  teacher?: number | null;
-  person_name: string;
-  section_name?: string;
-  pass_type?: string;
-  destination: string;
-  reason: string;
-  attachment?: string | null;
-  attachment_url?: string | null;
-  issued_by?: number | null;
-  issued_by_name?: string;
-  is_approved?: boolean;
-  approved_by?: number | null;
-  approved_by_name?: string;
-  approved_at?: string | null;
-  issued_at: string;
-  valid_until: string;
-  returned_at?: string | null;
-  is_cancelled?: boolean;
-  pass_status: 'PENDING_APPROVAL' | 'ACTIVE' | 'RETURNED' | 'OVERDUE' | 'CANCELLED';
-}
-
-interface StudentChoice {
-  id: number;
-  lrn: string;
-  full_name: string;
-  section_name?: string;
-}
-
-interface TeacherChoice {
-  id: number;
-  employee_id: string;
-  full_name: string;
-  department?: string;
-}
-
-interface PendingProofSelection {
-  kind: 'image' | 'pdf';
-  name: string;
-  mimeType: string;
-  sizeBytes?: number;
-  dataUrl?: string;
-  nativeUri?: string;
-  webFile?: File;
-}
+export type { ExitPassItem } from '../components/gatepass/gatePassShared';
 
 interface GatePassScreenProps {
   onBack?: () => void;
 }
-
-const STUDENT_PASS_TYPES = [
-  'Parent Hardcopy Excuse Letter',
-  'Clinic / Medical Clearance',
-  'Parent Pickup',
-  'Official Activity',
-  'Emergency Family Matter',
-] as const;
-
-const TEACHER_PASS_TYPES = [
-  'Official Travel Order',
-  'Division Seminar',
-  'Official Errand',
-  'DepEd Meeting',
-] as const;
-
-const STATUS_FILTER_OPTIONS = [
-  { key: 'PENDING_APPROVAL', label: 'Pending Approval' },
-  { key: 'ACTIVE', label: 'Active' },
-  { key: 'OVERDUE', label: 'Overdue' },
-  { key: 'RETURNED', label: 'Returned' },
-  { key: 'CANCELLED', label: 'Cancelled' },
-  { key: 'ALL', label: 'All' },
-] as const;
-
-const formatPassStatusLabel = (st: ExitPassItem['pass_status']): string => {
-  if (st === 'PENDING_APPROVAL') return 'PENDING APPROVAL';
-  return st;
-};
-
-const isPdfReference = (urlOrName?: string | null, mimeType?: string | null): boolean => {
-  const mime = String(mimeType || '').trim().toLowerCase();
-  if (mime === 'application/pdf') return true;
-  const raw = String(urlOrName || '').trim().toLowerCase();
-  if (!raw) return false;
-  if (raw.startsWith('data:application/pdf')) return true;
-  return raw.split('?')[0].split('#')[0].endsWith('.pdf');
-};
-
-const extractFilenameFromUrl = (raw?: string | null): string => {
-  if (!raw) return 'Attached Document';
-  if (raw.startsWith('data:')) {
-    return raw.startsWith('data:application/pdf') ? 'excuse_letter.pdf' : 'proof_image.jpg';
-  }
-  const clean = raw.split('?')[0].split('#')[0];
-  const seg = clean.substring(clean.lastIndexOf('/') + 1);
-  try {
-    return decodeURIComponent(seg || 'Attached Document');
-  } catch {
-    return seg || 'Attached Document';
-  }
-};
-
-const formatFileSize = (bytes?: number): string => {
-  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-};
-
-const estimateBase64Bytes = (rawBase64: string): number => {
-  const clean = rawBase64.replace(/\s+/g, '');
-  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
-  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
-};
-
-const getLowerExtension = (nameOrUri?: string | null): string => {
-  const clean = String(nameOrUri || '').trim().toLowerCase().split('?')[0].split('#')[0];
-  const dot = clean.lastIndexOf('.');
-  return dot >= 0 ? clean.slice(dot) : '';
-};
-
-const readFileAsDataUrlWeb = (file: File): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Could not read the selected file.'));
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        resolve(reader.result);
-      } else {
-        reject(new Error('Could not read the selected file.'));
-      }
-    };
-    reader.readAsDataURL(file);
-  });
 
 export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
   const { user } = useAuth();
@@ -234,10 +104,10 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
   const [existingProofUrl, setExistingProofUrl] = useState<string | null>(null);
   const [clearExistingProof, setClearExistingProof] = useState<boolean>(false);
 
-  const [form, setForm] = useState({
+  const [form, setForm] = useState<GatePassFormState>({
     student_id: '',
     teacher_id: user?.teacher_id ? String(user.teacher_id) : '',
-    pass_type: STUDENT_PASS_TYPES[0] as string,
+    pass_type: STUDENT_PASS_TYPES[0],
     destination: '',
     reason: '',
     duration_hours: '2',
@@ -246,77 +116,80 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
   const isMountedRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
 
-  const fetchPasses = useCallback(async (silent = false) => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+  const fetchPasses = useCallback(
+    async (silent = false) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
 
-    if (!silent) {
-      if (isMountedRef.current) setLoading(true);
-      try {
-        const [cached, base] = await Promise.all([
-          AsyncStorage.getItem(PASSES_CACHE_KEY),
-          getServerBaseUrl(),
-        ]);
-        if (isMountedRef.current && !controller.signal.aborted) {
-          if (base) setServerBase(base);
-          if (cached) {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed)) setPasses(parsed);
-          }
-        }
-      } catch {}
-    }
-
-    try {
-      const [passRes, stuRes, teaRes] = await Promise.allSettled([
-        apiClient.get<{ results?: ExitPassItem[] } | ExitPassItem[]>(ENDPOINTS.EXIT_PASSES, {
-          signal: controller.signal,
-        }),
-        allowStudentPass
-          ? apiClient.get(ENDPOINTS.STUDENT_DROPDOWN, { signal: controller.signal })
-          : Promise.resolve({ data: [] }),
-        isLeader
-          ? apiClient.get(ENDPOINTS.TEACHERS_DROPDOWN, { signal: controller.signal })
-          : Promise.resolve({ data: [] }),
-      ]);
-
-      if (!isMountedRef.current || controller.signal.aborted) return;
-
-      if (passRes.status === 'fulfilled' && passRes.value?.data) {
-        const data = passRes.value.data;
-        const list = Array.isArray(data)
-          ? data
-          : Array.isArray(data?.results)
-            ? data.results
-            : [];
-        setPasses(list);
-        AsyncStorage.setItem(PASSES_CACHE_KEY, JSON.stringify(list)).catch(() => {});
-      }
-
-      if (stuRes.status === 'fulfilled' && stuRes.value?.data) {
-        const raw = stuRes.value.data;
-        const list = Array.isArray(raw) ? raw : Array.isArray(raw?.results) ? raw.results : [];
-        setStudentChoices(list);
-      }
-
-      if (teaRes.status === 'fulfilled' && teaRes.value?.data) {
-        const raw = teaRes.value.data;
-        const list = Array.isArray(raw) ? raw : Array.isArray(raw?.results) ? raw.results : [];
-        setTeacherChoices(list);
-      }
-    } catch (err: unknown) {
-      if (!isMountedRef.current || isCanceledError(err)) return;
       if (!silent) {
-        showNotice('Notice', getFriendlyErrorMessage(err, 'Could not load exit passes right now.'));
+        if (isMountedRef.current) setLoading(true);
+        try {
+          const [cached, base] = await Promise.all([
+            AsyncStorage.getItem(PASSES_CACHE_KEY),
+            getServerBaseUrl(),
+          ]);
+          if (isMountedRef.current && !controller.signal.aborted) {
+            if (base) setServerBase(base);
+            if (cached) {
+              const parsed = JSON.parse(cached);
+              if (Array.isArray(parsed)) setPasses(parsed);
+            }
+          }
+        } catch {}
       }
-    } finally {
-      if (isMountedRef.current) {
-        setLoading(false);
-        setRefreshing(false);
+
+      try {
+        const [passRes, stuRes, teaRes] = await Promise.allSettled([
+          apiClient.get<{ results?: ExitPassItem[] } | ExitPassItem[]>(ENDPOINTS.EXIT_PASSES, {
+            signal: controller.signal,
+          }),
+          allowStudentPass
+            ? apiClient.get(ENDPOINTS.STUDENT_DROPDOWN, { signal: controller.signal })
+            : Promise.resolve({ data: [] }),
+          isLeader
+            ? apiClient.get(ENDPOINTS.TEACHERS_DROPDOWN, { signal: controller.signal })
+            : Promise.resolve({ data: [] }),
+        ]);
+
+        if (!isMountedRef.current || controller.signal.aborted) return;
+
+        if (passRes.status === 'fulfilled' && passRes.value?.data) {
+          const data = passRes.value.data;
+          const list = Array.isArray(data)
+            ? data
+            : Array.isArray(data?.results)
+              ? data.results
+              : [];
+          setPasses(list);
+          AsyncStorage.setItem(PASSES_CACHE_KEY, JSON.stringify(list)).catch(() => {});
+        }
+
+        if (stuRes.status === 'fulfilled' && stuRes.value?.data) {
+          const raw = stuRes.value.data;
+          const list = Array.isArray(raw) ? raw : Array.isArray(raw?.results) ? raw.results : [];
+          setStudentChoices(list);
+        }
+
+        if (teaRes.status === 'fulfilled' && teaRes.value?.data) {
+          const raw = teaRes.value.data;
+          const list = Array.isArray(raw) ? raw : Array.isArray(raw?.results) ? raw.results : [];
+          setTeacherChoices(list);
+        }
+      } catch (err: unknown) {
+        if (!isMountedRef.current || isCanceledError(err)) return;
+        if (!silent) {
+          showNotice('Notice', getFriendlyErrorMessage(err, 'Could not load exit passes right now.'));
+        }
+      } finally {
+        if (isMountedRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
-    }
-  }, [allowStudentPass, isLeader]);
+    },
+    [allowStudentPass, isLeader]
+  );
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -340,9 +213,7 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
     const q = studentPickerSearch.trim().toLowerCase();
     if (!q) return studentChoices.slice(0, 30);
     return studentChoices
-      .filter((s) =>
-        `${s.full_name} ${s.lrn} ${s.section_name || ''}`.toLowerCase().includes(q)
-      )
+      .filter((s) => `${s.full_name} ${s.lrn} ${s.section_name || ''}`.toLowerCase().includes(q))
       .slice(0, 30);
   }, [studentChoices, studentPickerSearch]);
 
@@ -446,9 +317,10 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
         showNotice('File Too Large', 'Captured photo exceeded 2 MB. Please retake closer or clearer.');
         return;
       }
-      const mime = asset.mimeType && ALLOWED_PROOF_MIMES.has(asset.mimeType.toLowerCase())
-        ? asset.mimeType.toLowerCase()
-        : 'image/jpeg';
+      const mime =
+        asset.mimeType && ALLOWED_PROOF_MIMES.has(asset.mimeType.toLowerCase())
+          ? asset.mimeType.toLowerCase()
+          : 'image/jpeg';
       const dataUrl = `data:${mime};base64,${asset.base64}`;
       setPendingProof({
         kind: 'image',
@@ -497,9 +369,10 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
         showNotice('File Too Large', 'Please choose a smaller image (under 2 MB).');
         return;
       }
-      const mime = asset.mimeType && ALLOWED_PROOF_MIMES.has(asset.mimeType.toLowerCase())
-        ? asset.mimeType.toLowerCase()
-        : 'image/jpeg';
+      const mime =
+        asset.mimeType && ALLOWED_PROOF_MIMES.has(asset.mimeType.toLowerCase())
+          ? asset.mimeType.toLowerCase()
+          : 'image/jpeg';
       const dataUrl = `data:${mime};base64,${asset.base64}`;
       setPendingProof({
         kind: 'image',
@@ -601,7 +474,6 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
 
     const parsedHours = Number.parseInt(cleanText(form.duration_hours, 2), 10);
     const hours = Math.max(1, Math.min(12, Number.isFinite(parsedHours) ? parsedHours : 2));
-    // Anchor from max(issued_at, now) so editing an overdue pass actually extends it into the future
     const issuedMs =
       editingPass && editingPass.issued_at ? new Date(editingPass.issued_at).getTime() : NaN;
     const baseMs =
@@ -789,26 +661,9 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
     return { bg: palette.surfaceSubtle, text: palette.textMuted };
   };
 
-  const passTypePresets = passScope === 'STUDENT' ? STUDENT_PASS_TYPES : TEACHER_PASS_TYPES;
   const resolvedExistingProof = !clearExistingProof
     ? resolveMediaUrl(existingProofUrl, serverBase)
     : null;
-  const hasAnyProofInForm = Boolean(pendingProof || resolvedExistingProof);
-  const formProofIsPdf = pendingProof
-    ? pendingProof.kind === 'pdf'
-    : isPdfReference(resolvedExistingProof);
-  const formProofImageUri = pendingProof
-    ? pendingProof.kind === 'image'
-      ? pendingProof.dataUrl || pendingProof.nativeUri || null
-      : null
-    : !formProofIsPdf
-      ? resolvedExistingProof
-      : null;
-
-  const selectedPassProofUrl = selectedPass
-    ? resolveMediaUrl(selectedPass.attachment_url || selectedPass.attachment, serverBase)
-    : null;
-  const selectedPassProofIsPdf = isPdfReference(selectedPassProofUrl);
 
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
@@ -920,9 +775,7 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
                 </Text>
 
                 <View style={styles.cardBottom}>
-                  <Text style={styles.dateText}>
-                    Valid until: {formatTime12h(item.valid_until)}
-                  </Text>
+                  <Text style={styles.dateText}>Valid until: {formatTime12h(item.valid_until)}</Text>
                   <Text style={styles.cardAction}>
                     {hasProof
                       ? isPdfReference(item.attachment_url || item.attachment)
@@ -938,485 +791,53 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
         />
       )}
 
-      {/* Create / Edit Exit Pass Modal */}
-      <Modal
+      <GatePassIssueModal
         visible={showIssueModal}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowIssueModal(false)}
-      >
-        <View style={styles.modalBg}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalHeading}>
-                {editingPass ? `Edit Pass ${editingPass.pass_number}` : 'Issue Authorized Exit Pass'}
-              </Text>
-              <TouchableOpacity onPress={() => setShowIssueModal(false)}>
-                <Ionicons name="close" size={22} color={palette.textPrimary} />
-              </TouchableOpacity>
-            </View>
+        onClose={() => setShowIssueModal(false)}
+        editingPass={editingPass}
+        allowStudentPass={allowStudentPass}
+        isLeader={isLeader}
+        passScope={passScope}
+        onChangePassScope={(nextScope) => {
+          setPassScope(nextScope);
+          setForm((p) => ({
+            ...p,
+            pass_type: nextScope === 'STUDENT' ? STUDENT_PASS_TYPES[0] : TEACHER_PASS_TYPES[0],
+          }));
+        }}
+        form={form}
+        setForm={setForm}
+        studentPickerSearch={studentPickerSearch}
+        setStudentPickerSearch={setStudentPickerSearch}
+        filteredStudentChoices={filteredStudentChoices}
+        teacherChoices={teacherChoices}
+        pendingProof={pendingProof}
+        resolvedExistingProof={resolvedExistingProof}
+        pickingProof={pickingProof}
+        submitting={submitting}
+        onPickFromCamera={() => void handlePickProofFromCamera()}
+        onPickFromGallery={() => void handlePickProofFromGallery()}
+        onPickDocument={() => void handlePickProofDocument()}
+        onRemoveProof={handleRemoveProofSelection}
+        onOpenExternalDocument={(url) => void handleOpenExternalDocument(url)}
+        onSubmit={() => void handleIssueSubmit()}
+      />
 
-            <ScrollView showsVerticalScrollIndicator={false}>
-              {!editingPass && allowStudentPass && (
-                <View style={styles.switchRow}>
-                  <TouchableOpacity
-                    style={[styles.switchBtn, passScope === 'STUDENT' && styles.switchBtnActive]}
-                    onPress={() => {
-                      setPassScope('STUDENT');
-                      setForm((p) => ({ ...p, pass_type: STUDENT_PASS_TYPES[0] }));
-                    }}
-                  >
-                    <Text
-                      style={[styles.switchText, passScope === 'STUDENT' && styles.switchTextActive]}
-                    >
-                      Student Exit Pass
-                    </Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.switchBtn, passScope === 'TEACHER' && styles.switchBtnActive]}
-                    onPress={() => {
-                      setPassScope('TEACHER');
-                      setForm((p) => ({ ...p, pass_type: TEACHER_PASS_TYPES[0] }));
-                    }}
-                  >
-                    <Text
-                      style={[styles.switchText, passScope === 'TEACHER' && styles.switchTextActive]}
-                    >
-                      Official Locator Slip
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-
-              {!isLeader && passScope === 'TEACHER' && !editingPass && (
-                <View style={styles.infoNoteBanner}>
-                  <Ionicons name="information-circle-outline" size={16} color={palette.warning} />
-                  <Text style={styles.infoNoteText}>
-                    Teacher Locator Slips start as Pending Approval until approved by a school leader (Admin, Principal, or Department Head).
-                  </Text>
-                </View>
-              )}
-
-              {/* Searchable Student Picker */}
-              {!editingPass && allowStudentPass && passScope === 'STUDENT' && (
-                <>
-                  <Text style={styles.inputLabel}>Select Student *</Text>
-                  <TextInput
-                    style={styles.inputField}
-                    placeholder="Type student name or LRN to filter..."
-                    placeholderTextColor={palette.textMuted}
-                    value={studentPickerSearch}
-                    onChangeText={setStudentPickerSearch}
-                  />
-                  <ChipRow
-                    options={filteredStudentChoices.map((st) => ({
-                      key: String(st.id),
-                      label: `${st.full_name} (${st.section_name || st.lrn})`,
-                    }))}
-                    selected={form.student_id}
-                    onSelect={(id) => setForm((p) => ({ ...p, student_id: id }))}
-                    contentContainerStyle={{ paddingVertical: 6 }}
-                  />
-                </>
-              )}
-
-              {/* Teacher Picker for School Leaders issuing Official Locator Slips */}
-              {!editingPass && passScope === 'TEACHER' && isLeader && teacherChoices.length > 0 && (
-                <>
-                  <Text style={styles.inputLabel}>Select Teacher *</Text>
-                  <ChipRow
-                    options={teacherChoices.map((t) => ({
-                      key: String(t.id),
-                      label: t.full_name,
-                    }))}
-                    selected={form.teacher_id}
-                    onSelect={(id) => setForm((p) => ({ ...p, teacher_id: id }))}
-                    contentContainerStyle={{ paddingVertical: 6 }}
-                  />
-                </>
-              )}
-
-              <Text style={styles.inputLabel}>Pass Type</Text>
-              <ChipRow
-                options={passTypePresets.map((pt) => ({ key: pt, label: pt }))}
-                selected={form.pass_type}
-                onSelect={(pt) => setForm((p) => ({ ...p, pass_type: pt }))}
-                contentContainerStyle={{ paddingVertical: 4 }}
-              />
-
-              <Text style={styles.inputLabel}>Destination *</Text>
-              <TextInput
-                style={styles.inputField}
-                placeholder="e.g. School Clinic, Division Office"
-                placeholderTextColor={palette.textMuted}
-                maxLength={160}
-                value={form.destination}
-                onChangeText={(val) => setForm({ ...form, destination: val })}
-              />
-
-              <Text style={styles.inputLabel}>Official Reason *</Text>
-              <TextInput
-                style={[styles.inputField, { height: 70, textAlignVertical: 'top', paddingTop: 8 }]}
-                placeholder="Enter reason for leaving campus..."
-                placeholderTextColor={palette.textMuted}
-                multiline
-                maxLength={300}
-                value={form.reason}
-                onChangeText={(val) => setForm({ ...form, reason: val })}
-              />
-
-              <Text style={styles.inputLabel}>Allowed Duration (Hours, 1 to 12)</Text>
-              <TextInput
-                style={styles.inputField}
-                placeholder="2"
-                placeholderTextColor={palette.textMuted}
-                keyboardType="numeric"
-                maxLength={2}
-                value={form.duration_hours}
-                onChangeText={(val) => setForm({ ...form, duration_hours: val })}
-              />
-
-              {/* Flexible Proof Attachment Picker (Camera, Gallery, or PDF/File) */}
-              <View style={styles.proofPickerCard}>
-                <Text style={styles.inputLabel}>
-                  {passScope === 'STUDENT'
-                    ? 'Hardcopy Excuse Letter / Proof (Photo or PDF)'
-                    : 'Travel Order / Supporting Proof (Photo or PDF)'}
-                </Text>
-                <Text style={styles.proofHelperText}>
-                  {passScope === 'STUDENT'
-                    ? 'Optional: attach a photo, gallery image, or PDF scan of the parent’s hardcopy excuse letter (up to 2 MB).'
-                    : 'Optional: attach a photo, gallery image, or PDF of your travel order or memo (up to 2 MB).'}
-                </Text>
-
-                {hasAnyProofInForm && (
-                  formProofIsPdf ? (
-                    <View style={styles.docPreviewCard}>
-                      <View style={styles.docBadge}>
-                        <Ionicons name="document-text-outline" size={20} color={palette.primary} />
-                        <Text style={styles.docBadgeText}>PDF</Text>
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <Text style={styles.docFileName} numberOfLines={1}>
-                          {pendingProof?.name || extractFilenameFromUrl(resolvedExistingProof)}
-                        </Text>
-                        <Text style={styles.docMetaText}>
-                          {pendingProof?.sizeBytes
-                            ? `PDF Document • ${formatFileSize(pendingProof.sizeBytes)}`
-                            : 'Attached PDF Document'}
-                        </Text>
-                      </View>
-                      {resolvedExistingProof && !pendingProof && (
-                        <TouchableOpacity
-                          style={styles.openDocSmallBtn}
-                          onPress={() => void handleOpenExternalDocument(resolvedExistingProof)}
-                        >
-                          <Text style={styles.openDocSmallBtnText}>Open</Text>
-                        </TouchableOpacity>
-                      )}
-                    </View>
-                  ) : formProofImageUri ? (
-                    <View style={styles.imagePreviewWrap}>
-                      <Image
-                        source={{ uri: formProofImageUri }}
-                        style={styles.proofFormImage}
-                        contentFit="contain"
-                      />
-                    </View>
-                  ) : null
-                )}
-
-                <View style={styles.proofActionRow}>
-                  {Platform.OS !== 'web' && (
-                    <>
-                      <TouchableOpacity
-                        style={[styles.proofActionBtn, (pickingProof || submitting) && { opacity: 0.6 }]}
-                        onPress={() => void handlePickProofFromCamera()}
-                        disabled={pickingProof || submitting}
-                      >
-                        <Ionicons name="camera-outline" size={14} color={palette.primary} />
-                        <Text style={styles.proofActionBtnText}>Camera</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[styles.proofActionBtn, (pickingProof || submitting) && { opacity: 0.6 }]}
-                        onPress={() => void handlePickProofFromGallery()}
-                        disabled={pickingProof || submitting}
-                      >
-                        <Ionicons name="images-outline" size={14} color={palette.primary} />
-                        <Text style={styles.proofActionBtnText}>Gallery</Text>
-                      </TouchableOpacity>
-                    </>
-                  )}
-                  <TouchableOpacity
-                    style={[styles.proofActionBtn, (pickingProof || submitting) && { opacity: 0.6 }]}
-                    onPress={() => void handlePickProofDocument()}
-                    disabled={pickingProof || submitting}
-                  >
-                    <Ionicons name="document-attach-outline" size={14} color={palette.primary} />
-                    <Text style={styles.proofActionBtnText}>
-                      {Platform.OS === 'web' ? 'Choose Photo or PDF' : 'PDF / File'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
-                {hasAnyProofInForm && (
-                  <TouchableOpacity
-                    style={styles.removeProofBtn}
-                    onPress={handleRemoveProofSelection}
-                    disabled={submitting}
-                  >
-                    <Ionicons name="trash-outline" size={14} color={palette.danger} />
-                    <Text style={styles.removeProofBtnText}>Remove Attached Proof</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              <TouchableOpacity
-                style={[styles.submitBtn, submitting && { opacity: 0.65 }]}
-                onPress={() => void handleIssueSubmit()}
-                disabled={submitting}
-              >
-                {submitting ? (
-                  <ActivityIndicator size="small" color={palette.onPrimary} />
-                ) : (
-                  <Text style={styles.submitBtnText}>
-                    {editingPass
-                      ? 'Save Pass Changes'
-                      : !isLeader && passScope === 'TEACHER'
-                        ? 'Submit Locator Slip for Approval'
-                        : 'Issue Exit Pass'}
-                  </Text>
-                )}
-              </TouchableOpacity>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* Pass Slip Detail Modal */}
-      <Modal
-        visible={Boolean(selectedPass)}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setSelectedPass(null)}
-      >
-        <View style={styles.modalBg}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalHeading}>Exit Pass Details</Text>
-              <TouchableOpacity onPress={() => setSelectedPass(null)}>
-                <Ionicons name="close" size={22} color={palette.textPrimary} />
-              </TouchableOpacity>
-            </View>
-
-            {selectedPass && (
-              <ScrollView showsVerticalScrollIndicator={false}>
-                <View style={styles.qrArea}>
-                  <View style={styles.qrQuietZone}>
-                    <QRCode
-                      value={`ATTENDSURE-PASS:${cleanText(selectedPass.pass_number, 64)}`}
-                      size={155}
-                      color={QR_COLORS.foreground}
-                      backgroundColor={QR_COLORS.background}
-                    />
-                  </View>
-                  <Text style={styles.qrHint}>
-                    {selectedPass.pass_status === 'PENDING_APPROVAL'
-                      ? 'Waiting for a school leader (Admin, Principal, or Department Head) to approve this locator slip.'
-                      : selectedPass.pass_scope === 'STUDENT'
-                        ? 'Student exit pass issued after verifying the parent’s hardcopy excuse letter at school.'
-                        : 'Approved official locator slip protecting the teacher from false alerts until the scheduled return time.'}
-                  </Text>
-                </View>
-
-                <View style={styles.infoRow}>
-                  <Text style={styles.infoLabel}>Pass Number:</Text>
-                  <Text style={styles.infoVal}>{selectedPass.pass_number}</Text>
-                </View>
-                <View style={styles.infoRow}>
-                  <Text style={styles.infoLabel}>Holder:</Text>
-                  <Text style={styles.infoVal}>{selectedPass.person_name}</Text>
-                </View>
-                {selectedPass.pass_type ? (
-                  <View style={styles.infoRow}>
-                    <Text style={styles.infoLabel}>Pass Type:</Text>
-                    <Text style={styles.infoVal}>{selectedPass.pass_type}</Text>
-                  </View>
-                ) : null}
-                <View style={styles.infoRow}>
-                  <Text style={styles.infoLabel}>Destination:</Text>
-                  <Text style={styles.infoVal}>{selectedPass.destination}</Text>
-                </View>
-                <View style={styles.infoRow}>
-                  <Text style={styles.infoLabel}>Reason:</Text>
-                  <Text style={styles.infoVal}>{selectedPass.reason}</Text>
-                </View>
-                <View style={styles.infoRow}>
-                  <Text style={styles.infoLabel}>Valid Until:</Text>
-                  <Text style={styles.infoVal}>{formatDateTime12h(selectedPass.valid_until)}</Text>
-                </View>
-                <View style={styles.infoRow}>
-                  <Text style={styles.infoLabel}>Status:</Text>
-                  <Text style={styles.infoVal}>{formatPassStatusLabel(selectedPass.pass_status)}</Text>
-                </View>
-                {selectedPass.issued_by_name ? (
-                  <View style={styles.infoRow}>
-                    <Text style={styles.infoLabel}>Issued / Requested By:</Text>
-                    <Text style={styles.infoVal}>{selectedPass.issued_by_name}</Text>
-                  </View>
-                ) : null}
-                {selectedPass.approved_by_name ? (
-                  <View style={styles.infoRow}>
-                    <Text style={styles.infoLabel}>Approved By:</Text>
-                    <Text style={styles.infoVal}>{selectedPass.approved_by_name}</Text>
-                  </View>
-                ) : null}
-
-                {selectedPassProofUrl ? (
-                  <View style={styles.proofBox}>
-                    <Text style={styles.infoLabel}>
-                      {selectedPass.pass_scope === 'STUDENT'
-                        ? 'Attached Hardcopy Excuse Letter / Proof:'
-                        : 'Attached Supporting Proof Document:'}
-                    </Text>
-                    {selectedPassProofIsPdf ? (
-                      <View style={styles.docPreviewCard}>
-                        <View style={styles.docBadge}>
-                          <Ionicons name="document-text-outline" size={20} color={palette.primary} />
-                          <Text style={styles.docBadgeText}>PDF</Text>
-                        </View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={styles.docFileName} numberOfLines={1}>
-                            {extractFilenameFromUrl(selectedPassProofUrl)}
-                          </Text>
-                          <Text style={styles.docMetaText}>PDF Proof Document</Text>
-                        </View>
-                        <TouchableOpacity
-                          style={styles.openDocSmallBtn}
-                          onPress={() => void handleOpenExternalDocument(selectedPassProofUrl)}
-                        >
-                          <Text style={styles.openDocSmallBtnText}>Open / View</Text>
-                        </TouchableOpacity>
-                      </View>
-                    ) : (
-                      <>
-                        <Image
-                          source={{ uri: selectedPassProofUrl }}
-                          style={styles.proofImage}
-                          contentFit="contain"
-                        />
-                        <TouchableOpacity
-                          style={[styles.proofActionBtn, { marginTop: 4 }]}
-                          onPress={() => void handleOpenExternalDocument(selectedPassProofUrl)}
-                        >
-                          <Ionicons name="open-outline" size={14} color={palette.primary} />
-                          <Text style={styles.proofActionBtnText}>Open Full Image</Text>
-                        </TouchableOpacity>
-                      </>
-                    )}
-                  </View>
-                ) : null}
-
-                {(selectedPass.pass_status === 'ACTIVE' || selectedPass.pass_status === 'OVERDUE') && (
-                  <TouchableOpacity
-                    style={[styles.confirmExitBtn, actionBusy && { opacity: 0.6 }]}
-                    onPress={() => void handleMarkReturned(selectedPass)}
-                    disabled={actionBusy}
-                  >
-                    <Ionicons name="checkmark-circle" size={16} color={palette.onPrimary} />
-                    <Text style={styles.confirmExitBtnText}>Mark Returned to Campus</Text>
-                  </TouchableOpacity>
-                )}
-
-                {isLeader &&
-                  selectedPass.pass_scope === 'TEACHER' &&
-                  selectedPass.pass_status === 'PENDING_APPROVAL' && (
-                    <TouchableOpacity
-                      style={[
-                        styles.confirmExitBtn,
-                        { backgroundColor: palette.success, marginTop: 8 },
-                        actionBusy && { opacity: 0.6 },
-                      ]}
-                      onPress={() => void handleApprovePass(selectedPass)}
-                      disabled={actionBusy}
-                    >
-                      <Ionicons name="shield-checkmark-outline" size={16} color={palette.onPrimary} />
-                      <Text style={styles.confirmExitBtnText}>Approve Official Locator Slip</Text>
-                    </TouchableOpacity>
-                  )}
-
-                {(() => {
-                  const isIssuer =
-                    user?.id !== undefined &&
-                    selectedPass.issued_by !== undefined &&
-                    selectedPass.issued_by !== null &&
-                    Number(selectedPass.issued_by) === Number(user.id);
-                  const isOwnStudentPass =
-                    allowStudentPass && selectedPass.pass_scope === 'STUDENT' && isIssuer;
-                  const isOwnPendingTeacherSlip =
-                    selectedPass.pass_scope === 'TEACHER' &&
-                    selectedPass.pass_status === 'PENDING_APPROVAL' &&
-                    isIssuer;
-                  const canEditOrDelete =
-                    isLeader ||
-                    isOwnPendingTeacherSlip ||
-                    (isOwnStudentPass && selectedPass.pass_status !== 'RETURNED');
-                  const canCancelSelected =
-                    (selectedPass.pass_status === 'PENDING_APPROVAL' ||
-                      selectedPass.pass_status === 'ACTIVE' ||
-                      selectedPass.pass_status === 'OVERDUE') &&
-                    (isLeader || isOwnStudentPass);
-                  if (!canEditOrDelete && !canCancelSelected) return null;
-                  return (
-                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-                      {canEditOrDelete && (
-                        <TouchableOpacity
-                          style={[
-                            styles.confirmExitBtn,
-                            { flex: 1, marginTop: 0, backgroundColor: palette.primarySoft },
-                          ]}
-                          onPress={() => openEditModal(selectedPass)}
-                          disabled={actionBusy}
-                        >
-                          <Ionicons name="create-outline" size={15} color={palette.primary} />
-                          <Text style={[styles.confirmExitBtnText, { color: palette.primary }]}>
-                            Edit
-                          </Text>
-                        </TouchableOpacity>
-                      )}
-                      {canCancelSelected && (
-                        <TouchableOpacity
-                          style={[
-                            styles.confirmExitBtn,
-                            { flex: 1, marginTop: 0, backgroundColor: palette.warning },
-                          ]}
-                          onPress={() => void handleCancelPass(selectedPass)}
-                          disabled={actionBusy}
-                        >
-                          <Text style={styles.confirmExitBtnText}>Cancel Pass</Text>
-                        </TouchableOpacity>
-                      )}
-                      {canEditOrDelete && (
-                        <TouchableOpacity
-                          style={[
-                            styles.confirmExitBtn,
-                            { width: 46, marginTop: 0, backgroundColor: palette.danger },
-                          ]}
-                          onPress={() => handleDeletePass(selectedPass)}
-                          disabled={actionBusy}
-                          accessibilityLabel="Delete Exit Pass"
-                        >
-                          <Ionicons name="trash-outline" size={16} color={palette.onPrimary} />
-                        </TouchableOpacity>
-                      )}
-                    </View>
-                  );
-                })()}
-              </ScrollView>
-            )}
-          </View>
-        </View>
-      </Modal>
+      <GatePassDetailModal
+        selectedPass={selectedPass}
+        onClose={() => setSelectedPass(null)}
+        serverBase={serverBase}
+        currentUserId={user?.id}
+        isLeader={isLeader}
+        allowStudentPass={allowStudentPass}
+        actionBusy={actionBusy}
+        onOpenExternalDocument={(url) => void handleOpenExternalDocument(url)}
+        onMarkReturned={(pass) => void handleMarkReturned(pass)}
+        onApprove={(pass) => void handleApprovePass(pass)}
+        onEdit={openEditModal}
+        onCancel={(pass) => void handleCancelPass(pass)}
+        onDelete={handleDeletePass}
+      />
     </SafeAreaView>
   );
 };
@@ -1504,201 +925,6 @@ const createStyles = (palette: ThemePalette, fonts: ReturnType<typeof useThemeMo
     },
     dateText: { fontSize: fonts.xs, color: palette.textMuted },
     cardAction: { fontSize: fonts.xs, fontWeight: fonts.weight.extrabold, color: palette.primary },
-    modalBg: {
-      flex: 1,
-      backgroundColor: 'rgba(15, 23, 42, 0.72)',
-      justifyContent: 'center',
-      padding: 16,
-    },
-    modalCard: {
-      backgroundColor: palette.surface,
-      borderRadius: 18,
-      padding: 16,
-      maxHeight: '88%',
-      borderWidth: 1,
-      borderColor: palette.border,
-    },
-    modalHeader: {
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      alignItems: 'center',
-      marginBottom: 10,
-    },
-    modalHeading: { fontSize: fonts.lg, fontWeight: fonts.weight.extrabold, color: palette.textPrimary },
-    switchRow: { flexDirection: 'row', gap: 8, marginBottom: 10 },
-    switchBtn: {
-      flex: 1,
-      paddingVertical: 9,
-      borderRadius: 10,
-      backgroundColor: palette.surfaceSubtle,
-      borderWidth: 1,
-      borderColor: palette.border,
-      alignItems: 'center',
-    },
-    switchBtnActive: { backgroundColor: palette.buttonBg, borderColor: palette.buttonBg },
-    switchText: { fontSize: fonts.xs, fontWeight: fonts.weight.extrabold, color: palette.textSecondary },
-    switchTextActive: { color: palette.onPrimary },
-    infoNoteBanner: {
-      flexDirection: 'row',
-      alignItems: 'flex-start',
-      gap: 8,
-      padding: 10,
-      borderRadius: 10,
-      backgroundColor: palette.warningLight,
-      borderWidth: 1,
-      borderColor: palette.warning,
-      marginBottom: 6,
-    },
-    infoNoteText: { flex: 1, fontSize: fonts.xxs, color: palette.textPrimary, lineHeight: 15 },
-    inputLabel: {
-      fontSize: fonts.xs,
-      fontWeight: fonts.weight.bold,
-      color: palette.textSecondary,
-      marginTop: 8,
-      marginBottom: 4,
-    },
-    inputField: {
-      backgroundColor: palette.surfaceSubtle,
-      borderWidth: 1,
-      borderColor: palette.borderStrong,
-      borderRadius: 10,
-      paddingHorizontal: 12,
-      height: 42,
-      fontSize: fonts.sm,
-      color: palette.textPrimary,
-    },
-    proofPickerCard: {
-      marginTop: 10,
-      padding: 12,
-      borderRadius: 12,
-      backgroundColor: palette.surfaceSubtle,
-      borderWidth: 1,
-      borderColor: palette.border,
-      gap: 8,
-    },
-    proofHelperText: { fontSize: fonts.xxs, color: palette.textMuted, lineHeight: 15 },
-    proofActionRow: { flexDirection: 'row', gap: 6 },
-    proofActionBtn: {
-      flex: 1,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 5,
-      height: 38,
-      borderRadius: 9,
-      backgroundColor: palette.primarySoft,
-      borderWidth: 1,
-      borderColor: palette.primary,
-      paddingHorizontal: 8,
-    },
-    proofActionBtnText: { fontSize: fonts.xs, fontWeight: fonts.weight.extrabold, color: palette.primary },
-    removeProofBtn: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 5,
-      height: 34,
-      borderRadius: 8,
-      backgroundColor: palette.dangerLight,
-    },
-    removeProofBtnText: { fontSize: fonts.xs, fontWeight: fonts.weight.bold, color: palette.danger },
-    docPreviewCard: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 10,
-      padding: 10,
-      borderRadius: 10,
-      backgroundColor: palette.surface,
-      borderWidth: 1,
-      borderColor: palette.borderStrong,
-    },
-    docBadge: {
-      width: 44,
-      height: 44,
-      borderRadius: 10,
-      backgroundColor: palette.primarySoft,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    docBadgeText: { fontSize: 9, fontWeight: fonts.weight.black, color: palette.primary },
-    docFileName: { fontSize: fonts.xs, fontWeight: fonts.weight.extrabold, color: palette.textPrimary },
-    docMetaText: { fontSize: fonts.xxs, color: palette.textSecondary, marginTop: 1 },
-    openDocSmallBtn: {
-      paddingVertical: 6,
-      paddingHorizontal: 10,
-      borderRadius: 8,
-      backgroundColor: palette.buttonBg,
-    },
-    openDocSmallBtnText: { fontSize: fonts.xxs, fontWeight: fonts.weight.extrabold, color: palette.onPrimary },
-    imagePreviewWrap: {
-      borderRadius: 10,
-      overflow: 'hidden',
-      backgroundColor: palette.surface,
-      borderWidth: 1,
-      borderColor: palette.borderStrong,
-      padding: 6,
-    },
-    proofFormImage: { width: '100%', height: 130, borderRadius: 8 },
-    submitBtn: {
-      backgroundColor: palette.buttonBg,
-      height: 46,
-      borderRadius: 12,
-      alignItems: 'center',
-      justifyContent: 'center',
-      marginTop: 14,
-    },
-    submitBtnText: { color: palette.onPrimary, fontSize: fonts.sm, fontWeight: fonts.weight.extrabold },
-    qrArea: { alignItems: 'center', marginBottom: 12 },
-    qrQuietZone: {
-      backgroundColor: QR_COLORS.background,
-      padding: 12,
-      borderRadius: 12,
-      borderWidth: 1,
-      borderColor: palette.border,
-      marginBottom: 8,
-    },
-    qrHint: { fontSize: fonts.xs, color: palette.textSecondary, textAlign: 'center' },
-    infoRow: {
-      flexDirection: 'row',
-      justifyContent: 'space-between',
-      paddingVertical: 7,
-      borderBottomWidth: 1,
-      borderBottomColor: palette.border,
-      gap: 10,
-    },
-    infoLabel: { fontSize: fonts.xs, fontWeight: fonts.weight.bold, color: palette.textMuted },
-    infoVal: {
-      fontSize: fonts.xs,
-      fontWeight: fonts.weight.extrabold,
-      color: palette.textPrimary,
-      flex: 1,
-      textAlign: 'right',
-    },
-    proofBox: {
-      marginTop: 10,
-      gap: 6,
-      padding: 10,
-      borderRadius: 10,
-      backgroundColor: palette.surfaceSubtle,
-      borderWidth: 1,
-      borderColor: palette.border,
-    },
-    proofImage: { width: '100%', height: 150, borderRadius: 8 },
-    confirmExitBtn: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6,
-      height: 42,
-      borderRadius: 10,
-      backgroundColor: palette.buttonBg,
-      marginTop: 12,
-    },
-    confirmExitBtnText: {
-      color: palette.onPrimary,
-      fontSize: fonts.xs,
-      fontWeight: fonts.weight.extrabold,
-    },
   });
 
 export default GatePassScreen;

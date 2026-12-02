@@ -41,8 +41,8 @@ function AppShell() {
       {!splashDone && (
         <SplashScreen
           loading={authLoading}
-          minDurationMs={5000}
-          maxDurationMs={7000}
+          minDurationMs={1300}
+          maxDurationMs={4000}
           onFinish={() => setSplashDone(true)}
         />
       )}

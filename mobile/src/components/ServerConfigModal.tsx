@@ -19,27 +19,31 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import {
   cleanUrl,
+  getDefaultProductionUrl,
   getServerBaseUrl,
   isValidServerUrl,
   setServerBaseUrl,
   resetServerBaseUrl,
   testServerConnection,
+  validateProductionServerUrl,
 } from '../services/configService';
 import { Button } from './common/Button';
 import { useThemeMode } from '../context/ThemeContext';
 import { cleanText, getFriendlyErrorMessage } from '../constants/theme';
-import { showNotice } from '../utils/helpers';
+import { confirmAction, showNotice } from '../utils/helpers';
 
 export interface ServerConfigModalProps {
   visible: boolean;
   onClose: () => void;
+  onSaved?: (newBaseUrl: string) => void;
 }
 
-export function ServerConfigModal({ visible, onClose }: ServerConfigModalProps) {
+export function ServerConfigModal({ visible, onClose, onSaved }: ServerConfigModalProps) {
   const { palette, spacing, radius, fonts } = useThemeMode();
   const [url, setUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const isMountedRef = useRef(true);
+  const defaultServerUrl = getDefaultProductionUrl();
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -69,29 +73,22 @@ export function ServerConfigModal({ visible, onClose }: ServerConfigModalProps) 
     };
   }, [visible]);
 
-  const handleSave = async () => {
-    if (busy) return;
-    const rawInput = cleanText(url, 300);
-    if (!rawInput || !isValidServerUrl(rawInput)) {
-      showNotice(
-        'Invalid Address',
-        'Enter a valid school server address (for example: http://192.168.100.9:8000).'
-      );
-      return;
-    }
-
-    const normalizedUrl = cleanUrl(rawInput);
+  const applyServerUrl = async (normalizedUrl: string) => {
     setBusy(true);
     try {
-      await setServerBaseUrl(normalizedUrl);
+      const saved = await setServerBaseUrl(normalizedUrl);
+      if (!saved) {
+        throw new Error('Could not save the school server address on this phone.');
+      }
       const check = await testServerConnection(normalizedUrl);
       if (!isMountedRef.current) return;
       setUrl(normalizedUrl);
+      onSaved?.(normalizedUrl);
       showNotice(
         check.ok ? 'Connected & Saved' : 'Address Saved',
         check.ok
           ? check.message
-          : `${check.message} Make sure your phone and server are on the same network.`
+          : `${check.message} Check your internet connection or verify the school domain name.`
       );
       onClose();
     } catch (err: unknown) {
@@ -107,16 +104,54 @@ export function ServerConfigModal({ visible, onClose }: ServerConfigModalProps) 
     }
   };
 
+  const handleSave = () => {
+    if (busy) return;
+    const rawInput = cleanText(url, 300);
+
+    if (!__DEV__) {
+      const check = validateProductionServerUrl(rawInput);
+      if (!check.ok || !check.normalized) {
+        showNotice(
+          'Invalid School Server Address',
+          check.error ||
+            'Enter a valid HTTPS school server domain (for example: https://macasandig.attendsure.com.ph).'
+        );
+        return;
+      }
+      const normalizedUrl = check.normalized;
+      confirmAction(
+        'Change School Server Address',
+        `Switch this phone to connect to:\n${normalizedUrl}\n\nOnly school admins should change this setting.`,
+        'Switch Server',
+        () => {
+          void applyServerUrl(normalizedUrl);
+        },
+        false
+      );
+      return;
+    }
+
+    if (!rawInput || !isValidServerUrl(rawInput)) {
+      showNotice(
+        'Invalid Address',
+        'Enter a valid school server address (for example: https://macasandig.attendsure.com.ph or http://192.168.100.9:8000).'
+      );
+      return;
+    }
+    void applyServerUrl(cleanUrl(rawInput));
+  };
+
   const handleReset = async () => {
     if (busy) return;
     setBusy(true);
     try {
       await resetServerBaseUrl();
-      const defaultUrl = await getServerBaseUrl();
+      const restoredUrl = await getServerBaseUrl();
       if (isMountedRef.current) {
-        setUrl(defaultUrl);
+        setUrl(restoredUrl);
+        onSaved?.(restoredUrl);
       }
-      showNotice('Reset Complete', 'Default school server address restored.');
+      showNotice('Reset Complete', `Default school server address restored (${restoredUrl}).`);
     } catch (err: unknown) {
       if (!isMountedRef.current) return;
       showNotice(
@@ -182,7 +217,9 @@ export function ServerConfigModal({ visible, onClose }: ServerConfigModalProps) 
               },
             ]}
           >
-            Enter the Wi-Fi IP or web address of your AttendSure school server.
+            {__DEV__
+              ? 'Admin setting: enter the school server web address or local development address.'
+              : `Admin setting: enter your school's public HTTPS domain (for example: https://macasandig.attendsure.com.ph). Default: ${defaultServerUrl}`}
           </Text>
 
           <Text
@@ -211,7 +248,7 @@ export function ServerConfigModal({ visible, onClose }: ServerConfigModalProps) 
             ]}
             value={url}
             onChangeText={setUrl}
-            placeholder="http://192.168.100.9:8000"
+            placeholder={__DEV__ ? 'http://192.168.100.9:8000' : 'https://macasandig.attendsure.com.ph'}
             placeholderTextColor={palette.textMuted}
             autoCapitalize="none"
             autoCorrect={false}

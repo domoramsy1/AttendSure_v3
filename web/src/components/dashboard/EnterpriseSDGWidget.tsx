@@ -661,53 +661,85 @@ export const EnterpriseSDGWidget: React.FC = () => {
         </div>
 
         <div style={{ ...cardStyle, backgroundColor: tokens.bgSurfaceSubtle, borderColor: tokens.borderSubtle }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ ...pillTagStyle, backgroundColor: tokens.warningLight, color: brand.warning }}>
-              TEACHER WORKLOAD &amp; SAVINGS
-            </span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span style={{ ...pillTagStyle, backgroundColor: tokens.warningLight, color: brand.warning }}>
+                TEACHER WORKLOAD &amp; SAVINGS
+              </span>
+              <span
+                title={
+                  workloadMetrics?.estimation_note ||
+                  'Estimated projection based on active teachers and avoided hardware costs.'
+                }
+                style={{
+                  ...pillTagStyle,
+                  backgroundColor: tokens.bgSurface,
+                  color: tokens.textSecondary,
+                  border: `1px solid ${tokens.borderStrong}`,
+                }}
+              >
+                ESTIMATED
+              </span>
+            </div>
             <Briefcase size={18} color={brand.warning} />
           </div>
           <div style={{ ...metricValueStyle, color: tokens.textPrimary }}>
-            {loading ? '...' : `${workloadMetrics?.teacher_hours_saved_monthly ?? 0} hrs/mo`}
+            {loading ? '...' : `~${workloadMetrics?.teacher_hours_saved_monthly ?? 0} hrs/mo`}
           </div>
           <div style={{ ...metricSubStyle, color: tokens.textMuted }}>
-            Teacher Clerical Time Saved on SF1/SF2/DTR
+            Estimated Teacher Clerical Time Saved on SF1/SF2/DTR (4 hrs/teacher/mo)
           </div>
           <div style={{ ...dividerStyle, backgroundColor: tokens.borderSubtle }} />
           <div style={{ ...metaRowStyle, color: tokens.textSecondary }}>
-            <span>Pure-Software Savings:</span>
+            <span>Est. Hardware Cost Avoided:</span>
             <strong style={{ color: brand.success }}>
-              PHP {((workloadMetrics?.zero_hardware_capex_saved_usd ?? 0) * 56).toLocaleString()}
+              ~PHP {((workloadMetrics?.zero_hardware_capex_saved_usd ?? 0) * 56).toLocaleString()}
             </strong>
           </div>
           <div style={{ ...metaRowStyle, color: tokens.textSecondary }}>
-            <span>Active Class Schedules:</span>
+            <span>Active Class Schedules (Live):</span>
             <strong style={{ color: tokens.textPrimary }}>{workloadMetrics?.active_schedules ?? 0} Periods</strong>
           </div>
         </div>
 
         <div style={{ ...cardStyle, backgroundColor: tokens.bgSurfaceSubtle, borderColor: tokens.borderSubtle }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ ...pillTagStyle, backgroundColor: tokens.successLight, color: brand.success }}>
-              PAPERLESS SCHOOL OPERATIONS
-            </span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span style={{ ...pillTagStyle, backgroundColor: tokens.successLight, color: brand.success }}>
+                PAPERLESS SCHOOL OPERATIONS
+              </span>
+              <span
+                title={
+                  paperlessMetrics?.estimation_note ||
+                  'Estimated projection based on live attendance scans, active sections, and active teachers.'
+                }
+                style={{
+                  ...pillTagStyle,
+                  backgroundColor: tokens.bgSurface,
+                  color: tokens.textSecondary,
+                  border: `1px solid ${tokens.borderStrong}`,
+                }}
+              >
+                ESTIMATED
+              </span>
+            </div>
             <Leaf size={18} color={brand.success} />
           </div>
           <div style={{ ...metricValueStyle, color: brand.success }}>
-            {loading ? '...' : `${(paperlessMetrics?.paper_sheets_saved ?? 0).toLocaleString()} Sheets`}
+            {loading ? '...' : `~${(paperlessMetrics?.paper_sheets_saved ?? 0).toLocaleString()} Sheets`}
           </div>
           <div style={{ ...metricSubStyle, color: tokens.textMuted }}>
-            Paper Class Lists Saved ({paperlessMetrics?.estimated_co2_reduced_kg ?? 0} kg CO2e reduced)
+            Estimated Paper Class Lists Saved (~{paperlessMetrics?.estimated_co2_reduced_kg ?? 0} kg CO2e reduced)
           </div>
           <div style={{ ...dividerStyle, backgroundColor: tokens.borderSubtle }} />
           <div style={{ ...metaRowStyle, color: tokens.textSecondary }}>
-            <span>Hardware Waste Avoided:</span>
-            <strong style={{ color: tokens.textPrimary }}>{paperlessMetrics?.hardware_ewaste_avoided_kg ?? 0} kg</strong>
+            <span>Est. Hardware Waste Avoided:</span>
+            <strong style={{ color: tokens.textPrimary }}>~{paperlessMetrics?.hardware_ewaste_avoided_kg ?? 0} kg</strong>
           </div>
           <div style={{ ...metaRowStyle, color: tokens.textSecondary }}>
             <span>Est. Annual Savings:</span>
             <strong style={{ color: brand.success }}>
-              PHP {(paperlessMetrics?.estimated_annual_savings_php ?? 0).toLocaleString()}
+              ~PHP {(paperlessMetrics?.estimated_annual_savings_php ?? 0).toLocaleString()}
             </strong>
           </div>
         </div>
@@ -741,6 +773,22 @@ export const EnterpriseSDGWidget: React.FC = () => {
             </strong>
           </div>
         </div>
+      </div>
+
+      <div
+        style={{
+          fontSize: '0.72rem',
+          color: tokens.textSecondary,
+          backgroundColor: tokens.bgSurfaceSubtle,
+          border: `1px solid ${tokens.borderSubtle}`,
+          borderRadius: 8,
+          padding: '8px 12px',
+          lineHeight: 1.45,
+        }}
+      >
+        <strong style={{ color: tokens.textPrimary }}>Data Transparency Note:</strong>{' '}
+        {impactData?.estimation_notes?.summary ||
+          'Attendance counts, gender parity, SARDO flags, GPS check-ins, and audit logs come directly from the live school database. Time, cost, paper, e-waste, and carbon savings marked ESTIMATED are planning projections based on active school counts.'}
       </div>
 
       <div style={{ ...sardoBoxStyle, backgroundColor: tokens.bgSurfaceSubtle, borderColor: tokens.borderSubtle }}>

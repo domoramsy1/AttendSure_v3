@@ -33,6 +33,8 @@ export const AUTH_TOKEN_KEY = 'attendsure_auth_token';
 export const REFRESH_TOKEN_KEY = 'attendsure_refresh_token';
 const LEGACY_TOKEN_KEYS = ['user_token', 'attendsure_token'];
 const ACCESS_REFRESH_WINDOW_SECONDS = 60;
+const NATIVE_SECURE_STORAGE_REQUIRED_MESSAGE =
+  'Secure device storage is required on this phone to keep your sign-in session safe. Please make sure your phone lock screen is enabled, restart AttendSure, and try again.';
 
 type AuthExpiredListener = () => void;
 const authExpiredListeners = new Set<AuthExpiredListener>();
@@ -85,42 +87,77 @@ export function isJwtExpiringSoon(
 }
 
 async function secureRead(key: string): Promise<string | null> {
-  const store = getSecureStore();
-  if (store) {
+  if (Platform.OS === 'web') {
     try {
-      const val = await store.getItemAsync(key);
-      const clean = sanitizeToken(val);
-      if (clean) return clean;
-    } catch {}
+      return sanitizeToken(await AsyncStorage.getItem(key));
+    } catch {
+      return null;
+    }
   }
+
+  const store = getSecureStore();
+  if (!store) {
+    return null;
+  }
+
+  let val: string | null = null;
   try {
-    return sanitizeToken(await AsyncStorage.getItem(key));
+    val = await store.getItemAsync(key);
   } catch {
     return null;
   }
+
+  const clean = sanitizeToken(val);
+  if (clean) {
+    // Clean up any stale plaintext token left over from older app installs
+    await AsyncStorage.removeItem(key).catch(() => {});
+    return clean;
+  }
+
+  // One-time upgrade: migrate any legacy AsyncStorage JWT into SecureStore, or fail closed.
+  const legacyPlain = sanitizeToken(await AsyncStorage.getItem(key).catch(() => null));
+  if (legacyPlain) {
+    try {
+      await store.setItemAsync(key, legacyPlain, {
+        keychainAccessible: store.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+      });
+      await AsyncStorage.removeItem(key).catch(() => {});
+      return legacyPlain;
+    } catch {
+      // Never silently downgrade back to plaintext AsyncStorage on native phones
+      return null;
+    }
+  }
+
+  return null;
 }
 
 async function secureWrite(key: string, value: string): Promise<void> {
   const clean = sanitizeToken(value);
   if (!clean) return;
-  const store = getSecureStore();
-  let storedInKeychain = false;
-  if (store) {
-    try {
-      await store.setItemAsync(key, clean, {
-        keychainAccessible: store.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-      });
-      storedInKeychain = true;
-    } catch {
-      storedInKeychain = false;
-    }
-  }
-  if (Platform.OS === 'web' || !storedInKeychain) {
+
+  if (Platform.OS === 'web') {
     await AsyncStorage.setItem(key, clean).catch(() => {});
-  } else {
-    // Keep AsyncStorage clean of raw JWTs on native devices when SecureStore succeeded
-    await AsyncStorage.removeItem(key).catch(() => {});
+    return;
   }
+
+  const store = getSecureStore();
+  if (!store) {
+    await AsyncStorage.removeItem(key).catch(() => {});
+    throw new Error(NATIVE_SECURE_STORAGE_REQUIRED_MESSAGE);
+  }
+
+  try {
+    await store.setItemAsync(key, clean, {
+      keychainAccessible: store.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+    });
+  } catch {
+    // Fail closed: never store JWTs in plaintext AsyncStorage on native phones
+    throw new Error(NATIVE_SECURE_STORAGE_REQUIRED_MESSAGE);
+  }
+
+  // Keep AsyncStorage clean of raw JWTs on native devices
+  await AsyncStorage.removeItem(key).catch(() => {});
 }
 
 export async function saveAuthTokens(
@@ -136,6 +173,13 @@ export async function saveAuthTokens(
 export async function readStoredAccessToken(): Promise<string | null> {
   const primary = await secureRead(AUTH_TOKEN_KEY);
   if (primary) return primary;
+
+  if (Platform.OS !== 'web') {
+    // Clean up obsolete legacy plaintext token keys without trusting them
+    await AsyncStorage.multiRemove(LEGACY_TOKEN_KEYS).catch(() => {});
+    return null;
+  }
+
   for (const legacyKey of LEGACY_TOKEN_KEYS) {
     const legacy = sanitizeToken(await AsyncStorage.getItem(legacyKey).catch(() => null));
     if (legacy) return legacy;

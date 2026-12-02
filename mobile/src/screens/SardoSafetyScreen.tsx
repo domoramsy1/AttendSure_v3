@@ -315,27 +315,42 @@ export const SardoSafetyScreen: React.FC = () => {
             </View>
 
             <View style={styles.kpiCard}>
-              <Text style={styles.kpiTag}>TEACHER WORKLOAD &amp; SAVINGS</Text>
+              <View style={styles.rowBetween}>
+                <Text style={styles.kpiTag}>TEACHER WORKLOAD &amp; SAVINGS</Text>
+                <View style={styles.estimatedPill}>
+                  <Text style={styles.estimatedPillText}>ESTIMATED</Text>
+                </View>
+              </View>
               <Text style={styles.kpiBig}>
-                {workloadMetrics.teacher_hours_saved_monthly ?? 0} hrs/mo
+                ~{workloadMetrics.teacher_hours_saved_monthly ?? 0} hrs/mo
               </Text>
-              <Text style={styles.kpiSub}>Clerical time saved on SF1 / SF2 / Form 48</Text>
+              <Text style={styles.kpiSub}>
+                Estimated clerical time saved on SF1 / SF2 / Form 48 (4 hrs/teacher/mo)
+              </Text>
               <Text style={styles.kpiMeta}>
-                Active Class Periods: {workloadMetrics.active_schedules ?? 0}
+                Est. Hardware Cost Avoided: PHP{' '}
+                {Number((workloadMetrics.zero_hardware_capex_saved_usd ?? 0) * 56).toLocaleString()} • Live Class Periods:{' '}
+                {workloadMetrics.active_schedules ?? 0}
               </Text>
             </View>
 
             <View style={styles.kpiCard}>
-              <Text style={styles.kpiTag}>PAPERLESS SCHOOL OPERATIONS</Text>
+              <View style={styles.rowBetween}>
+                <Text style={styles.kpiTag}>PAPERLESS SCHOOL OPERATIONS</Text>
+                <View style={styles.estimatedPill}>
+                  <Text style={styles.estimatedPillText}>ESTIMATED</Text>
+                </View>
+              </View>
               <Text style={[styles.kpiBig, { color: palette.success }]}>
-                {Number(paperlessMetrics.paper_sheets_saved ?? 0).toLocaleString()} Sheets
+                ~{Number(paperlessMetrics.paper_sheets_saved ?? 0).toLocaleString()} Sheets
               </Text>
               <Text style={styles.kpiSub}>
-                Paper Class Lists Saved ({paperlessMetrics.estimated_co2_reduced_kg ?? 0} kg CO2e)
+                Estimated paper class lists saved (~{paperlessMetrics.estimated_co2_reduced_kg ?? 0} kg CO2e)
               </Text>
               <Text style={styles.kpiMeta}>
                 Est. Annual Savings: PHP{' '}
-                {Number(paperlessMetrics.estimated_annual_savings_php ?? 0).toLocaleString()}
+                {Number(paperlessMetrics.estimated_annual_savings_php ?? 0).toLocaleString()} • Est. E-Waste Avoided:{' '}
+                {paperlessMetrics.hardware_ewaste_avoided_kg ?? 0} kg
               </Text>
             </View>
 
@@ -349,6 +364,13 @@ export const SardoSafetyScreen: React.FC = () => {
               <Text style={styles.kpiMeta}>
                 Open Alerts: {governanceMetrics.open_loafing_incidents ?? 0} • Audit Logs (Month):{' '}
                 {governanceMetrics.tamper_evident_audit_logs_this_month ?? 0}
+              </Text>
+            </View>
+
+            <View style={styles.estimateNoteBox}>
+              <Text style={styles.estimateNoteText}>
+                {impactData?.estimation_notes?.summary ||
+                  'Live counts come directly from school attendance and audit records. Figures marked ESTIMATED are planning projections based on active teacher, section, and scan counts.'}
               </Text>
             </View>
           </View>
@@ -583,6 +605,31 @@ const createStyles = (palette: ThemePalette, fonts: ReturnType<typeof useThemeMo
       gap: 4,
     },
     kpiTag: { fontSize: fonts.xxs, fontWeight: fonts.weight.extrabold, color: palette.primary },
+    estimatedPill: {
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 999,
+      backgroundColor: palette.surfaceSubtle,
+      borderWidth: 1,
+      borderColor: palette.borderStrong,
+    },
+    estimatedPillText: {
+      fontSize: 9,
+      fontWeight: fonts.weight.extrabold,
+      color: palette.textSecondary,
+    },
+    estimateNoteBox: {
+      backgroundColor: palette.surfaceSubtle,
+      borderRadius: 12,
+      padding: 12,
+      borderWidth: 1,
+      borderColor: palette.border,
+    },
+    estimateNoteText: {
+      fontSize: fonts.xs,
+      color: palette.textSecondary,
+      lineHeight: 17,
+    },
     kpiBig: { fontSize: fonts.xl, fontWeight: fonts.weight.black, color: palette.textPrimary },
     kpiSub: { fontSize: fonts.xs, color: palette.textSecondary },
     kpiMeta: { fontSize: fonts.xs, fontWeight: fonts.weight.bold, color: palette.textMuted, marginTop: 2 },
