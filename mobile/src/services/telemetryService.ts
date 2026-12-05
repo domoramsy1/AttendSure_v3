@@ -8,7 +8,11 @@ import type * as NetworkType from 'expo-network';
 import { apiClient } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
 import { getFriendlyErrorMessage } from '../constants/theme';
-import { formatTime12h } from '../utils/formatters';
+import {
+  formatTime12h,
+  getServerNow,
+  toServerSyncedTimestampMs,
+} from '../utils/formatters';
 import { getOrCreateDeviceUuid, getHardwareDeviceUuid } from './deviceService';
 import {
   enqueueOfflineHeartbeat,
@@ -180,7 +184,7 @@ export const evaluateRealSignal = (
   return { label: 'Weak', percentage: 25 };
 };
 
-export const format12HourTime = (date: Date = new Date()): string =>
+export const format12HourTime = (date: Date = getServerNow()): string =>
   formatTime12h(date, { includeSeconds: true });
 
 export const sendLiveHeartbeat = async (
@@ -276,16 +280,17 @@ export const sendLiveHeartbeat = async (
     collectCurrentPhoneHealth(),
   ]);
 
+  const syncedGpsTimestampMs = toServerSyncedTimestampMs(gpsTimestampMs);
   const pingPayload = {
     latitude: Number(lat.toFixed(6)),
     longitude: Number(lng.toFixed(6)),
     accuracy_meters: acc !== null ? Number(acc.toFixed(1)) : 15,
     speed_mps: speedMps,
-    gps_timestamp_ms: gpsTimestampMs,
+    gps_timestamp_ms: syncedGpsTimestampMs,
     device_id: hardwareUuid,
     is_mock_location: false,
     ping_source: 'FOREGROUND' as const,
-    recorded_at: new Date(gpsTimestampMs).toISOString(),
+    recorded_at: new Date(syncedGpsTimestampMs).toISOString(),
     ...phoneHealth,
   };
 

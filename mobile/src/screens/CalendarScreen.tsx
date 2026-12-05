@@ -194,6 +194,7 @@ export const CalendarScreen: React.FC = () => {
 
   // 4. Input Sanitization & Override Submission
   const handleAddException = async () => {
+    if (submitting) return;
     if (!isAdmin) {
       showNotice('Permission Required', 'Only school administrators can add calendar overrides.');
       return;
@@ -269,6 +270,10 @@ export const CalendarScreen: React.FC = () => {
       await apiClient.delete(`${ENDPOINTS.HOLIDAYS}${encodeURIComponent(String(id))}/`);
       if (isMounted.current) {
         setExceptions((prev) => prev.filter((item) => item.id !== id));
+        if (editingExceptionId === id) {
+          setEditingExceptionId(null);
+          setExceptionReason('');
+        }
       }
     } catch (err: unknown) {
       showNotice('Error', getFriendlyErrorMessage(err, 'Could not remove this calendar override.'));

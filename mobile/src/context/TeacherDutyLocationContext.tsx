@@ -24,7 +24,7 @@ import { ENDPOINTS } from '../api/endpoints';
 import { useAuth } from './AuthContext';
 import { getFriendlyErrorMessage } from '../constants/theme';
 import { calculateDistanceMeters } from '../utils/helpers';
-import { toTimeInputValue } from '../utils/formatters';
+import { getManilaDateString, getServerNow, toTimeInputValue } from '../utils/formatters';
 import {
   isTeacherOnDutyStored,
   setTeacherOnDutyFlag,
@@ -124,13 +124,7 @@ const LAST_KNOWN_MAX_ACCURACY_METERS = 250;
 
 const TeacherDutyLocationContext = createContext<TeacherDutyLocationValue | undefined>(undefined);
 
-const getLocalTodayStr = (): string => {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-};
+const getLocalTodayStr = (): string => getManilaDateString(getServerNow());
 
 const parseBoundarySnapshot = (raw: Record<string, unknown>): CampusBoundarySnapshot => {
   const lat = raw.latitude !== null && raw.latitude !== undefined ? Number(raw.latitude) : null;
@@ -174,7 +168,7 @@ const toLiveCoords = (position: Location.LocationObject): LiveGpsCoords => ({
       : null,
   mocked: Boolean(position.mocked),
   timestampMs: Math.round(position.timestamp || Date.now()),
-  timestamp: format12HourTime(new Date()),
+  timestamp: format12HourTime(getServerNow()),
 });
 
 export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }> = ({
@@ -294,7 +288,12 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
         setZoneStatus('OFF_DUTY');
       }
     }
-    await setTeacherOnDutyFlag(nextOnDuty);
+    // Persist duty state immediately; run background location permission/task setup asynchronously
+    // so Android background-location dialogs never block Time In / Time Out completion.
+    await AsyncStorage.setItem('attendsure_teacher_on_duty', nextOnDuty ? 'true' : 'false').catch(
+      () => {}
+    );
+    void setTeacherOnDutyFlag(nextOnDuty).catch(() => {});
   }, []);
 
   const transmitDutyHeartbeat = useCallback(
@@ -362,7 +361,7 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
         if (!isOnDutyRef.current) {
           if (isMountedRef.current) {
             setZoneStatus('OFF_DUTY');
-            setLastPingTime(format12HourTime(new Date()));
+            setLastPingTime(format12HourTime(getServerNow()));
           }
           return;
         }
@@ -383,7 +382,7 @@ export const TeacherDutyLocationProvider: React.FC<{ children: React.ReactNode }
         const res = rawRes as HeartbeatServerReply;
 
         lastHeartbeatSentRef.current = Date.now();
-        setLastPingTime(format12HourTime(new Date()));
+        setLastPingTime(format12HourTime(getServerNow()));
 
         // Do not overwrite duty or zone state when the server ignored a sudden GPS jump
         if (res.ignored) {

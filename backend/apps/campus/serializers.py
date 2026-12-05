@@ -5,27 +5,34 @@ from rest_framework import serializers
 
 
 class CampusBoundaryInputSerializer(serializers.Serializer):
-    campus_name = serializers.CharField(max_length=150, required=False, default="Main Campus")
-    center_latitude = serializers.FloatField(min_value=-90.0, max_value=90.0)
-    center_longitude = serializers.FloatField(min_value=-180.0, max_value=180.0)
-    radius_meters = serializers.IntegerField(min_value=20, max_value=5000, default=150)
-    loafing_grace_minutes = serializers.IntegerField(min_value=0, max_value=120, required=False, default=10)
+    campus_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    center_latitude = serializers.FloatField(min_value=-90.0, max_value=90.0, required=False)
+    center_longitude = serializers.FloatField(min_value=-180.0, max_value=180.0, required=False)
+    radius_meters = serializers.IntegerField(min_value=20, max_value=5000, required=False)
+    loafing_grace_minutes = serializers.IntegerField(min_value=0, max_value=180, required=False)
     duty_start_time = serializers.TimeField(required=False)
     duty_end_time = serializers.TimeField(required=False)
-    enforce_geofence_checkin = serializers.BooleanField(required=False, default=True)
+    enforce_geofence_checkin = serializers.BooleanField(required=False)
 
     def to_internal_value(self, data):
         mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
+        empty_vals = ("", "null", "none", "undefined")
         if "campus_name" not in mutable and "name" in mutable:
-            mutable["campus_name"] = mutable["name"]
+            mutable["campus_name"] = mutable.pop("name")
         if "center_latitude" not in mutable and "latitude" in mutable:
-            mutable["center_latitude"] = mutable["latitude"]
+            mutable["center_latitude"] = mutable.pop("latitude")
         if "center_longitude" not in mutable and "longitude" in mutable:
-            mutable["center_longitude"] = mutable["longitude"]
+            mutable["center_longitude"] = mutable.pop("longitude")
         if "radius_meters" not in mutable and "geofence_radius_meters" in mutable:
-            mutable["radius_meters"] = mutable["geofence_radius_meters"]
+            mutable["radius_meters"] = mutable.pop("geofence_radius_meters")
         if "loafing_grace_minutes" not in mutable and "grace_minutes" in mutable:
-            mutable["loafing_grace_minutes"] = mutable["grace_minutes"]
+            mutable["loafing_grace_minutes"] = mutable.pop("grace_minutes")
+        for time_key in ("duty_start_time", "duty_end_time"):
+            if time_key in mutable and str(mutable[time_key] or "").strip().lower() in empty_vals:
+                mutable.pop(time_key, None)
+        for num_key in ("center_latitude", "center_longitude", "radius_meters", "loafing_grace_minutes"):
+            if num_key in mutable and str(mutable[num_key] or "").strip().lower() in empty_vals:
+                mutable.pop(num_key, None)
         return super().to_internal_value(mutable)
 
 

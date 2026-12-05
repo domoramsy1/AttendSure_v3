@@ -183,6 +183,8 @@ export const SettingsScreen: React.FC = () => {
   const isMountedRef = useRef<boolean>(true);
   const abortRef = useRef<AbortController | null>(null);
 
+  const settingsProfileCacheKey = `${SETTINGS_PROFILE_CACHE_KEY}_${user?.id ?? 'anon'}`;
+
   const fetchProfile = useCallback(async () => {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -190,7 +192,7 @@ export const SettingsScreen: React.FC = () => {
 
     try {
       const [cached, base] = await Promise.all([
-        AsyncStorage.getItem(SETTINGS_PROFILE_CACHE_KEY),
+        AsyncStorage.getItem(settingsProfileCacheKey),
         getServerBaseUrl(),
       ]);
       if (isMountedRef.current && !controller.signal.aborted) {
@@ -219,12 +221,12 @@ export const SettingsScreen: React.FC = () => {
         setLastName(res.data.last_name || '');
         setContactNumber(res.data.contact_number || res.data.phone || '');
         setEmail(res.data.email || '');
-        AsyncStorage.setItem(SETTINGS_PROFILE_CACHE_KEY, JSON.stringify(res.data)).catch(() => {});
+        AsyncStorage.setItem(settingsProfileCacheKey, JSON.stringify(res.data)).catch(() => {});
       }
     } catch (err: unknown) {
       if (isCanceledError(err)) return;
     }
-  }, []);
+  }, [settingsProfileCacheKey]);
 
   const loadSchoolConfig = useCallback(async () => {
     if (!allowSchoolSetup) return;
@@ -406,6 +408,7 @@ export const SettingsScreen: React.FC = () => {
   );
 
   const handleSaveProfile = async () => {
+    if (saving) return;
     const cleanFirst = cleanText(firstName, 80);
     const cleanMiddle = cleanText(middleName, 80);
     const cleanLast = cleanText(lastName, 80);
@@ -489,7 +492,7 @@ export const SettingsScreen: React.FC = () => {
         setLastName(normalizedProfile.last_name || '');
         setContactNumber(normalizedProfile.contact_number || normalizedProfile.phone || '');
         setEmail(normalizedProfile.email || '');
-        AsyncStorage.setItem(SETTINGS_PROFILE_CACHE_KEY, JSON.stringify(normalizedProfile)).catch(() => {});
+        AsyncStorage.setItem(settingsProfileCacheKey, JSON.stringify(normalizedProfile)).catch(() => {});
         await updateUser(normalizedProfile as Partial<NonNullable<typeof user>>);
         void refreshUser();
       }
@@ -513,16 +516,32 @@ export const SettingsScreen: React.FC = () => {
   };
 
   const handleSaveSchoolConfig = async () => {
+    if (schoolSaving) return;
     if (!schoolForm.school_name.trim()) {
       showNotice('School Name Required', 'Please enter the official school name.');
       return;
     }
+    const rawLat = schoolForm.latitude.trim();
+    const rawLng = schoolForm.longitude.trim();
+    const lat = rawLat ? Number(rawLat) : undefined;
+    const lng = rawLng ? Number(rawLng) : undefined;
+    const rad = Number(schoolForm.geofence_radius_meters);
+
+    if (lat !== undefined && (!Number.isFinite(lat) || lat < -90 || lat > 90)) {
+      showNotice('Invalid Latitude', 'Campus latitude must be between -90 and 90.');
+      return;
+    }
+    if (lng !== undefined && (!Number.isFinite(lng) || lng < -180 || lng > 180)) {
+      showNotice('Invalid Longitude', 'Campus longitude must be between -180 and 180.');
+      return;
+    }
+    if (!Number.isFinite(rad) || rad < 20 || rad > 5000) {
+      showNotice('Invalid Boundary Radius', 'Boundary radius must be between 20 and 5000 meters.');
+      return;
+    }
+
     setSchoolSaving(true);
     try {
-      const lat = schoolForm.latitude.trim() ? Number(schoolForm.latitude) : undefined;
-      const lng = schoolForm.longitude.trim() ? Number(schoolForm.longitude) : undefined;
-      const rad = Number(schoolForm.geofence_radius_meters) || 150;
-
       const payload: Record<string, unknown> = {
         school_name: cleanText(schoolForm.school_name, 160),
         school_id: cleanText(schoolForm.school_id, 40),
@@ -537,10 +556,10 @@ export const SettingsScreen: React.FC = () => {
         email: cleanText(schoolForm.email, 150),
         website: cleanText(schoolForm.website, 200),
         weekend_rest_enabled: schoolForm.weekend_rest_enabled,
-        geofence_radius_meters: Math.max(20, Math.min(5000, rad)),
+        geofence_radius_meters: Math.round(rad),
       };
-      if (lat !== undefined && Number.isFinite(lat)) payload.latitude = lat;
-      if (lng !== undefined && Number.isFinite(lng)) payload.longitude = lng;
+      if (lat !== undefined) payload.latitude = Number(lat.toFixed(6));
+      if (lng !== undefined) payload.longitude = Number(lng.toFixed(6));
 
       (['school_logo', 'left_logo', 'right_logo'] as const).forEach((key) => {
         if (key in logoUploads) {
@@ -559,6 +578,7 @@ export const SettingsScreen: React.FC = () => {
   };
 
   const runMaintenanceAction = async (key: MaintenanceActionKey) => {
+    if (maintBusy !== null) return;
     setMaintBusy(key);
     try {
       if (key === 'AUDIT') {

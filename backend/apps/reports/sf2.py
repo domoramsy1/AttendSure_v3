@@ -24,7 +24,7 @@ def resolve_month(raw_month) -> tuple[int, str]:
     clean = str(raw_month or "").strip()
     if not clean:
         return 10, "October"
-    if clean.isdigit():
+    if clean.isascii() and clean.isdigit():
         num = int(clean)
         if 1 <= num <= 12:
             return num, MONTH_NAMES[num - 1]

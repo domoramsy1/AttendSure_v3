@@ -208,8 +208,15 @@ export const SectionAdviserForm: React.FC<SectionAdviserFormProps> = ({
     !sectionConflict.adviser_conflict.can_handle_classes ||
     (sectionConflict.adviser_conflict.has_existing_advisory && !sectionForm.allow_multiple_advisories);
 
+  useEffect(() => {
+    if (sectionForm.id && !sections.some((item) => item.id === sectionForm.id)) {
+      setSectionForm(EMPTY_SECTION_FORM);
+    }
+  }, [sections, sectionForm.id]);
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || sectionBlocked) return;
     const cleanName = sanitizeAcademicField(sectionForm.name, 80).trim();
     const cleanRoomNumber = sanitizeAcademicField(sectionForm.room_number, 50).trim();
     if (!cleanName) {

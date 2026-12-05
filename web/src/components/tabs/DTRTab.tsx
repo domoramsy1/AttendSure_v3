@@ -385,7 +385,7 @@ export const DTRTab: React.FC = () => {
   }, [fetchDTR]);
 
   const handleSubmitDTR = () => {
-    if (!dtrData) return;
+    if (!dtrData || actionProcessing) return;
 
     showConfirm({
       title: 'Certify & Submit DTR',
@@ -424,7 +424,7 @@ export const DTRTab: React.FC = () => {
   };
 
   const handleApproveByDeptHead = () => {
-    if (!dtrData) return;
+    if (!dtrData || actionProcessing) return;
 
     showConfirm({
       title: 'Approve Official DTR',
@@ -463,7 +463,7 @@ export const DTRTab: React.FC = () => {
   };
 
   const handleExcuseAlertByPrincipal = async () => {
-    if (!dtrData || !selectedAlertRow) return;
+    if (!dtrData || !selectedAlertRow || actionProcessing) return;
     const cleanReason = sanitizeInput(excuseRemarks, 240);
     if (!cleanReason) {
       showAlert({

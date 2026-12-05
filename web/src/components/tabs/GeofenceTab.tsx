@@ -7,7 +7,7 @@
  * File: web/src/components/tabs/GeofenceTab.tsx
  */
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import apiClient, { peekApiCache } from '../../api/client';
@@ -21,6 +21,7 @@ import { exportToCsv } from '../common/Pagination';
 import { LoafingMonitorPanel } from './LoafingMonitorPanel';
 import { canEditGeofence, canResetBoundDevice, getCurrentUserFromStorage } from '../../utils/permissions';
 import { formatPhoneBatteryLabel, formatPhoneNetworkLabel } from '../../utils/alertLabels';
+import { getManilaDateString } from '../../utils/timeFormat';
 import { GeofenceBoundaryForm } from './geofence/GeofenceBoundaryForm';
 import { GeofenceTeacherTable } from './geofence/GeofenceTeacherTable';
 import { GeofenceAuditHistoryView } from './geofence/GeofenceAuditHistoryView';
@@ -80,14 +81,25 @@ export const GeofenceTab: React.FC = () => {
   const [mapLayer, setMapLayer] = useState<'streets' | 'satellite'>('streets');
   const [geoData, setGeoData] = useState<GeofenceOverviewData | null>(cachedGeo ?? null);
 
-  const [auditRecords, setAuditRecords] = useState<AuditRecord[]>([]);
+  const [rawAuditRecords, setRawAuditRecords] = useState<AuditRecord[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
   const [totalDatabaseRecords, setTotalDatabaseRecords] = useState<number>(0);
   const [auditSearchQuery, setAuditSearchQuery] = useState<string>('');
   const [auditTeacherFilter, setAuditTeacherFilter] = useState<string>('ALL');
   const [auditVerdictFilter, setAuditVerdictFilter] = useState<'ALL' | 'INSIDE' | 'OUTSIDE'>('ALL');
   const [dateFilterMode, setDateFilterMode] = useState<'ALL_LOGS' | 'SPECIFIC_DATE'>('ALL_LOGS');
-  const [auditDate, setAuditDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [auditDate, setAuditDate] = useState<string>(() => getManilaDateString());
+
+  const auditRecords = useMemo(() => {
+    const cleanQuery = sanitizeInput(auditSearchQuery, 80).toLowerCase();
+    if (!cleanQuery) return rawAuditRecords;
+    return rawAuditRecords.filter(
+      (r) =>
+        (r.teacher_name || '').toLowerCase().includes(cleanQuery) ||
+        (r.employee_id || '').toLowerCase().includes(cleanQuery) ||
+        (r.device_id || '').toLowerCase().includes(cleanQuery)
+    );
+  }, [rawAuditRecords, auditSearchQuery]);
 
   const [lat, setLat] = useState<number | null>(() => {
     const sLat = parseFloat(String(cachedGeo?.latitude ?? (school as any)?.latitude));
@@ -226,18 +238,9 @@ export const GeofenceTab: React.FC = () => {
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
-        const rawRecords: AuditRecord[] = Array.isArray(res.data?.records) ? res.data.records : [];
-        const cleanQuery = sanitizeInput(auditSearchQuery, 80).toLowerCase();
-        const filtered = cleanQuery
-          ? rawRecords.filter(
-              (r) =>
-                (r.teacher_name || '').toLowerCase().includes(cleanQuery) ||
-                (r.employee_id || '').toLowerCase().includes(cleanQuery) ||
-                (r.device_id || '').toLowerCase().includes(cleanQuery)
-            )
-          : rawRecords;
-        setAuditRecords(filtered);
-        setTotalDatabaseRecords(res.data?.count ?? filtered.length);
+        const fetchedRecords: AuditRecord[] = Array.isArray(res.data?.records) ? res.data.records : [];
+        setRawAuditRecords(fetchedRecords);
+        setTotalDatabaseRecords(res.data?.count ?? fetchedRecords.length);
       } catch (err: unknown) {
         const anyErr = err as { name?: string; code?: string };
         if (controller.signal.aborted || anyErr?.name === 'CanceledError' || anyErr?.code === 'ERR_CANCELED') {
@@ -256,7 +259,7 @@ export const GeofenceTab: React.FC = () => {
         }
       }
     },
-    [dateFilterMode, auditDate, auditTeacherFilter, auditVerdictFilter, auditSearchQuery, showAlert]
+    [dateFilterMode, auditDate, auditTeacherFilter, auditVerdictFilter, showAlert]
   );
 
   useEffect(() => {
@@ -636,7 +639,23 @@ export const GeofenceTab: React.FC = () => {
 
   const handleSavePerimeter = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin || lat === null || lng === null || radius === null) return;
+    if (saving || !isAdmin || lat === null || lng === null || radius === null) return;
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+      showAlert({
+        title: 'Invalid Latitude',
+        message: 'Campus latitude must be between -90 and 90 degrees.',
+        type: 'error',
+      });
+      return;
+    }
+    if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+      showAlert({
+        title: 'Invalid Longitude',
+        message: 'Campus longitude must be between -180 and 180 degrees.',
+        type: 'error',
+      });
+      return;
+    }
     if (!Number.isFinite(radius) || radius < 20 || radius > 5000) {
       showAlert({
         title: 'Invalid Boundary Radius',

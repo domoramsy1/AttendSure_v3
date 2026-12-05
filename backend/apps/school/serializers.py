@@ -33,12 +33,28 @@ from .services import (
 )
 
 
+def _get_or_create_building(name: str) -> Building | None:
+    clean = _clean_text(name, 100)
+    if not clean:
+        return None
+    existing = Building.objects.filter(name__iexact=clean).first()
+    if existing:
+        return existing
+    return Building.objects.create(name=clean)
+
+
 class RoomSerializer(serializers.ModelSerializer):
-    building = serializers.CharField(required=False, allow_blank=True, default="")
+    building = serializers.CharField(required=False, allow_blank=True)
 
     class Meta:
         model = Room
         fields = ["id", "name", "building", "capacity", "room_type", "is_active"]
+
+    def to_internal_value(self, data):
+        mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
+        if "capacity" in mutable and mutable["capacity"] in ("", None, "null", "undefined"):
+            mutable.pop("capacity", None)
+        return super().to_internal_value(mutable)
 
     def validate_name(self, value: str) -> str:
         clean = _clean_text(value, 100)
@@ -50,6 +66,11 @@ class RoomSerializer(serializers.ModelSerializer):
         if qs.exists():
             raise serializers.ValidationError("A classroom with this name already exists.")
         return clean
+
+    def validate_capacity(self, value: int) -> int:
+        if value < 1 or value > 1000:
+            raise serializers.ValidationError("Classroom capacity must be between 1 and 1000.")
+        return value
 
     def to_representation(self, instance: Room) -> dict:
         return {
@@ -66,15 +87,14 @@ class RoomSerializer(serializers.ModelSerializer):
         b_name = _clean_text(validated_data.pop("building", ""), 100)
         validated_data["name"] = _clean_text(validated_data.get("name", ""), 100)
         if b_name:
-            b_obj, _ = Building.objects.get_or_create(name=b_name)
-            validated_data["building"] = b_obj
+            validated_data["building"] = _get_or_create_building(b_name)
         return super().create(validated_data)
 
     @transaction.atomic
     def update(self, instance, validated_data):
         if "building" in validated_data:
             b_name = _clean_text(validated_data.pop("building"), 100)
-            instance.building = Building.objects.get_or_create(name=b_name)[0] if b_name else None
+            instance.building = _get_or_create_building(b_name) if b_name else None
         if "name" in validated_data:
             validated_data["name"] = _clean_text(validated_data["name"], 100)
         return super().update(instance, validated_data)
@@ -87,14 +107,17 @@ class GradeLevelSerializer(serializers.ModelSerializer):
         model = GradeLevel
         fields = ["id", "level_number", "level_order", "code", "name", "stage"]
         extra_kwargs = {
-            "code": {"required": False, "allow_blank": True},
-            "level_number": {"required": False},
+            "code": {"required": False, "allow_blank": True, "validators": []},
+            "level_number": {"required": False, "validators": []},
+            "name": {"validators": []},
         }
 
     def to_internal_value(self, data):
         mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
         if "level_number" not in mutable and "level_order" in mutable:
-            mutable["level_number"] = mutable["level_order"]
+            mutable["level_number"] = mutable.pop("level_order")
+        else:
+            mutable.pop("level_order", None)
         if "name" in mutable:
             mutable["name"] = _clean_text(mutable["name"], 100)
         if "code" in mutable:
@@ -102,8 +125,32 @@ class GradeLevelSerializer(serializers.ModelSerializer):
         return super().to_internal_value(mutable)
 
     def validate(self, attrs):
-        if not self.instance and "level_number" not in attrs:
+        level_number = (
+            attrs.get("level_number")
+            if "level_number" in attrs
+            else (self.instance.level_number if self.instance else None)
+        )
+        if level_number is None:
             raise serializers.ValidationError({"level_number": "Grade level number is required."})
+        if level_number < 1 or level_number > 12:
+            raise serializers.ValidationError({"level_number": "Grade level number must be between 1 and 12."})
+
+        name = attrs.get("name") if "name" in attrs else (self.instance.name if self.instance else "")
+        if not str(name or "").strip():
+            raise serializers.ValidationError({"name": "Grade level name is required."})
+
+        raw_code = attrs.get("code") if "code" in attrs else (self.instance.code if self.instance else "")
+        resolved_code = _clean_text(raw_code, 20) or f"G{level_number}"
+        attrs["code"] = resolved_code
+
+        exclude_pk = self.instance.pk if self.instance else None
+        if GradeLevel.objects.filter(level_number=level_number).exclude(pk=exclude_pk).exists():
+            raise serializers.ValidationError({"level_number": "This grade level number already exists."})
+        if GradeLevel.objects.filter(name__iexact=name).exclude(pk=exclude_pk).exists():
+            raise serializers.ValidationError({"name": "A grade level with this name already exists."})
+        if GradeLevel.objects.filter(code__iexact=resolved_code).exclude(pk=exclude_pk).exists():
+            raise serializers.ValidationError({"code": "A grade level with this code already exists."})
+
         return attrs
 
 
@@ -113,20 +160,60 @@ class SchoolYearSerializer(serializers.ModelSerializer):
     class Meta:
         model = SchoolYear
         fields = ["id", "name", "code", "start_date", "baseline_cutoff_date", "end_date", "is_active"]
-        extra_kwargs = {"name": {"required": False}}
+        extra_kwargs = {
+            "name": {"required": False, "validators": []},
+            "baseline_cutoff_date": {"required": False, "allow_null": True},
+        }
 
     def to_internal_value(self, data):
         mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
         if not mutable.get("name") and mutable.get("code"):
-            mutable["name"] = _clean_text(mutable["code"], 20)
-        elif mutable.get("name"):
-            mutable["name"] = _clean_text(mutable["name"], 20)
+            mutable["name"] = _clean_text(mutable.pop("code"), 20)
+        else:
+            mutable.pop("code", None)
+            if mutable.get("name"):
+                mutable["name"] = _clean_text(mutable["name"], 20)
+        if "baseline_cutoff_date" in mutable and str(mutable["baseline_cutoff_date"] or "").strip().lower() in (
+            "",
+            "null",
+            "none",
+            "undefined",
+        ):
+            mutable["baseline_cutoff_date"] = None
         return super().to_internal_value(mutable)
 
     def validate(self, attrs):
-        if not self.instance and not attrs.get("name"):
+        name = attrs.get("name") if "name" in attrs else (self.instance.name if self.instance else "")
+        if not str(name or "").strip():
             raise serializers.ValidationError({"name": "School year name is required (e.g., 2026-2027)."})
+
+        exclude_pk = self.instance.pk if self.instance else None
+        if SchoolYear.objects.filter(name__iexact=name).exclude(pk=exclude_pk).exists():
+            raise serializers.ValidationError({"name": "This school year already exists."})
+
+        start_date = attrs.get("start_date") if "start_date" in attrs else (self.instance.start_date if self.instance else None)
+        end_date = attrs.get("end_date") if "end_date" in attrs else (self.instance.end_date if self.instance else None)
+        if start_date and end_date and end_date <= start_date:
+            raise serializers.ValidationError({"end_date": "End date must be after start date."})
+
         return attrs
+
+    def _sync_active_school_settings(self, instance: SchoolYear) -> None:
+        if instance.is_active:
+            SchoolSettings.objects.all().update(active_school_year=instance)
+            cache.delete("school:metadata:raw")
+
+    @transaction.atomic
+    def create(self, validated_data):
+        instance = super().create(validated_data)
+        self._sync_active_school_settings(instance)
+        return instance
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        instance = super().update(instance, validated_data)
+        self._sync_active_school_settings(instance)
+        return instance
 
 
 class SubjectSerializer(serializers.ModelSerializer):
@@ -136,6 +223,30 @@ class SubjectSerializer(serializers.ModelSerializer):
     class Meta:
         model = Subject
         fields = ["id", "code", "title", "grade_level", "subject_category", "tier", "subject_type", "units"]
+        extra_kwargs = {
+            "code": {"validators": []},
+            "grade_level": {"required": False, "allow_null": True},
+        }
+
+    def to_internal_value(self, data):
+        mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
+        if "subject_category" in mutable and mutable.get("subject_category") not in (None, ""):
+            mutable.pop("tier", None)
+        elif "tier" in mutable:
+            mutable["subject_category"] = mutable.pop("tier")
+        else:
+            mutable.pop("tier", None)
+
+        if "grade_level" in mutable and str(mutable["grade_level"] or "").strip().lower() in (
+            "",
+            "null",
+            "none",
+            "undefined",
+        ):
+            mutable["grade_level"] = None
+        if "units" in mutable and mutable["units"] in ("", None, "null", "undefined"):
+            mutable.pop("units", None)
+        return super().to_internal_value(mutable)
 
     def validate_code(self, value: str) -> str:
         clean = _clean_text(value, 30)
@@ -149,7 +260,15 @@ class SubjectSerializer(serializers.ModelSerializer):
         return clean
 
     def validate_title(self, value: str) -> str:
-        return _clean_text(value, 200)
+        clean = _clean_text(value, 200)
+        if not clean:
+            raise serializers.ValidationError("Subject title is required.")
+        return clean
+
+    def validate_units(self, value: int) -> int:
+        if value < 1 or value > 20:
+            raise serializers.ValidationError("Subject units must be between 1 and 20.")
+        return value
 
 
 class SchoolHolidaySerializer(serializers.ModelSerializer):
@@ -158,7 +277,6 @@ class SchoolHolidaySerializer(serializers.ModelSerializer):
         source="holiday_type",
         choices=["HOLIDAY", "SUSPENSION", "EVENT"],
         required=False,
-        default="HOLIDAY",
     )
     reason = serializers.CharField(source="title", required=False)
 
@@ -169,13 +287,26 @@ class SchoolHolidaySerializer(serializers.ModelSerializer):
 
     def to_internal_value(self, data):
         mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
-        if not mutable.get("reason") and mutable.get("title"):
-            mutable["reason"] = _clean_text(mutable["title"], 150)
-        elif mutable.get("reason"):
-            mutable["reason"] = _clean_text(mutable["reason"], 150)
+        has_title = "title" in mutable and bool(_clean_text(mutable.get("title"), 150))
+        has_reason = "reason" in mutable and bool(_clean_text(mutable.get("reason"), 150))
+        if has_reason:
+            mutable["title"] = _clean_text(mutable.pop("reason"), 150)
+        elif has_title:
+            mutable["title"] = _clean_text(mutable.get("title"), 150)
+            mutable.pop("reason", None)
+        else:
+            mutable.pop("reason", None)
         if "type" in mutable and mutable["type"]:
             mutable["type"] = str(mutable["type"]).strip().upper()
         return super().to_internal_value(mutable)
+
+    def validate_date(self, value):
+        qs = SchoolHoliday.objects.filter(holiday_date=value)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A holiday or event is already saved for this date.")
+        return value
 
     def validate(self, attrs):
         if not self.partial and not str(attrs.get("title") or "").strip():
@@ -286,7 +417,20 @@ class SchoolSettingsSerializer(serializers.ModelSerializer):
                         parsed = float(raw_coord)
                         if not math.isfinite(parsed):
                             raise ValueError("non-finite")
+                        limit = 90.0 if coord_key == "latitude" else 180.0
+                        if not (-limit <= parsed <= limit):
+                            raise serializers.ValidationError(
+                                {
+                                    coord_key: (
+                                        "Campus latitude must be between -90 and 90."
+                                        if coord_key == "latitude"
+                                        else "Campus longitude must be between -180 and 180."
+                                    )
+                                }
+                            )
                         mutable[coord_key] = round(parsed, 6)
+                    except serializers.ValidationError:
+                        raise
                     except (TypeError, ValueError):
                         raise serializers.ValidationError({coord_key: f"Invalid {coord_key} value."})
 
@@ -335,7 +479,8 @@ class SchoolSettingsSerializer(serializers.ModelSerializer):
 
         has_gps = any(k in validated_data for k in ("latitude", "longitude", "geofence_radius_meters"))
         curr_b = (instance.campus_boundary if instance and instance.campus_boundary else None) or (
-            CampusBoundary.objects.filter(is_active=True).first() or CampusBoundary.objects.first()
+            CampusBoundary.objects.filter(is_active=True).order_by("id").first()
+            or CampusBoundary.objects.order_by("id").first()
         )
         lat = validated_data.pop("latitude", float(curr_b.center_latitude) if curr_b else 8.4858)
         lng = validated_data.pop("longitude", float(curr_b.center_longitude) if curr_b else 124.6567)
@@ -347,23 +492,70 @@ class SchoolSettingsSerializer(serializers.ModelSerializer):
                 or (instance.school_name if instance else "Main Campus"),
                 150,
             ) or "Main Campus"
-            if curr_b:
+
+            named_qs = CampusBoundary.objects.filter(campus_name__iexact=b_name)
+            if curr_b is not None:
+                named_qs = named_qs.exclude(pk=curr_b.pk)
+            existing_named = named_qs.order_by("id").first()
+
+            target_boundary = None
+            if existing_named is not None:
+                other_school_qs = SchoolSettings.objects.filter(campus_boundary=existing_named)
+                if instance is not None:
+                    other_school_qs = other_school_qs.exclude(pk=instance.pk)
+                if not other_school_qs.exists():
+                    existing_named.campus_name = b_name
+                    existing_named.center_latitude = Decimal(f"{float(lat):.6f}")
+                    existing_named.center_longitude = Decimal(f"{float(lng):.6f}")
+                    existing_named.radius_meters = int(rad)
+                    existing_named.is_active = True
+                    existing_named.save()
+                    target_boundary = existing_named
+                elif curr_b is not None:
+                    curr_b.center_latitude = Decimal(f"{float(lat):.6f}")
+                    curr_b.center_longitude = Decimal(f"{float(lng):.6f}")
+                    curr_b.radius_meters = int(rad)
+                    curr_b.is_active = True
+                    curr_b.save()
+                    target_boundary = curr_b
+                else:
+                    suffix = 2
+                    unique_name = b_name
+                    while CampusBoundary.objects.filter(campus_name__iexact=unique_name).exists():
+                        unique_name = f"{b_name[:140]} ({suffix})"
+                        suffix += 1
+                    target_boundary = CampusBoundary.objects.create(
+                        campus_name=unique_name,
+                        center_latitude=Decimal(f"{float(lat):.6f}"),
+                        center_longitude=Decimal(f"{float(lng):.6f}"),
+                        radius_meters=int(rad),
+                        is_active=True,
+                    )
+            elif curr_b is not None:
                 curr_b.campus_name = b_name
                 curr_b.center_latitude = Decimal(f"{float(lat):.6f}")
                 curr_b.center_longitude = Decimal(f"{float(lng):.6f}")
                 curr_b.radius_meters = int(rad)
                 curr_b.is_active = True
                 curr_b.save()
-                validated_data["campus_boundary"] = curr_b
+                target_boundary = curr_b
             else:
-                validated_data["campus_boundary"] = CampusBoundary.objects.create(
+                target_boundary = CampusBoundary.objects.create(
                     campus_name=b_name,
                     center_latitude=Decimal(f"{float(lat):.6f}"),
                     center_longitude=Decimal(f"{float(lng):.6f}"),
                     radius_meters=int(rad),
                     is_active=True,
                 )
+
+            CampusBoundary.objects.filter(is_active=True).exclude(pk=target_boundary.pk).update(
+                is_active=False
+            )
+            validated_data["campus_boundary"] = target_boundary
             cache.delete("campus:active_boundary")
+        elif instance is not None and not instance.campus_boundary_id and curr_b is not None:
+            if not SchoolSettings.objects.filter(campus_boundary=curr_b).exclude(pk=instance.pk).exists():
+                validated_data["campus_boundary"] = curr_b
 
     @transaction.atomic
     def create(self, validated_data):
@@ -459,15 +651,21 @@ class SectionSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
         if "adviser" not in mutable and "adviser_id" in mutable:
-            mutable["adviser"] = mutable.get("adviser_id")
+            mutable["adviser"] = mutable.pop("adviser_id")
+        else:
+            mutable.pop("adviser_id", None)
         if "adviser" in mutable and str(mutable["adviser"]).strip().lower() in ("", "null", "none", "undefined"):
             mutable["adviser"] = None
         if "room_name" not in mutable and "room_number" in mutable:
-            mutable["room_name"] = _clean_text(mutable.get("room_number", ""), 100)
+            mutable["room_name"] = _clean_text(mutable.pop("room_number", ""), 100)
+        else:
+            mutable.pop("room_number", None)
         if "name" in mutable:
             mutable["name"] = _clean_text(mutable["name"], 100)
         if "room_name" in mutable:
             mutable["room_name"] = _clean_text(mutable["room_name"], 100)
+        if "capacity" in mutable and mutable["capacity"] in ("", None, "null", "undefined"):
+            mutable.pop("capacity", None)
         return super().to_internal_value(mutable)
 
     def get_adviser_photo_url(self, obj):
@@ -578,14 +776,21 @@ class ClassPeriodSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
         if "teacher" not in mutable and "teacher_id" in mutable:
-            mutable["teacher"] = mutable["teacher_id"]
+            mutable["teacher"] = mutable.pop("teacher_id")
+        else:
+            mutable.pop("teacher_id", None)
+        if "teacher" in mutable and str(mutable["teacher"] or "").strip().lower() in ("", "null", "none", "undefined"):
+            mutable["teacher"] = None
         if "section" not in mutable and "section_id" in mutable:
-            mutable["section"] = mutable["section_id"]
+            mutable["section"] = mutable.pop("section_id")
         if "subject" not in mutable and "subject_id" in mutable:
-            mutable["subject"] = mutable["subject_id"]
-        raw_dow = mutable.get("day_of_week") or mutable.get("days_of_week")
-        if raw_dow is not None:
-            mutable["day_of_week"] = normalize_day_of_week(raw_dow)
+            mutable["subject"] = mutable.pop("subject_id")
+        if "day_of_week" in mutable and mutable.get("day_of_week") not in (None, ""):
+            mutable["day_of_week"] = normalize_day_of_week(mutable["day_of_week"])
+            mutable.pop("days_of_week", None)
+        elif "days_of_week" in mutable and mutable.get("days_of_week") not in (None, ""):
+            mutable["day_of_week"] = normalize_day_of_week(mutable.pop("days_of_week"))
+        else:
             mutable.pop("days_of_week", None)
         return super().to_internal_value(mutable)
 

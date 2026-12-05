@@ -73,14 +73,14 @@ def _parse_opt_pos_int(raw: Any, name: str) -> int | None:
 
 def _parse_pagination(params: Any) -> tuple[int, int | None]:
     raw_page = str(params.get("page") or "1").strip()
-    if not raw_page.isdigit() or int(raw_page) < 1:
+    if not raw_page.isascii() or not raw_page.isdigit() or int(raw_page) < 1:
         raise AppError("INVALID_PAGE", "Page must be a positive whole number.", 400)
     page = int(raw_page)
 
     raw_size = str(params.get("page_size") or "25").strip().upper()
     if raw_size in ("ALL", "MAX"):
         return 1, None
-    if not raw_size.isdigit() or int(raw_size) < 1:
+    if not raw_size.isascii() or not raw_size.isdigit() or int(raw_size) < 1:
         raise AppError("INVALID_PAGE_SIZE", "Page size must be a positive whole number or ALL.", 400)
     return page, min(500, int(raw_size))
 

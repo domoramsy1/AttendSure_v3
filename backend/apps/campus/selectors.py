@@ -454,8 +454,8 @@ def get_campus_audit_history(*, user, request=None) -> dict:
             else:
                 pings_qs = pings_qs.none()
                 incidents_qs = incidents_qs.none()
-        teacher_id = request.query_params.get("teacher_id")
-        if teacher_id and str(teacher_id).isdigit():
+        teacher_id = str(request.query_params.get("teacher_id") or "").strip()
+        if teacher_id and teacher_id.isascii() and teacher_id.isdigit():
             parsed_teacher_id = int(teacher_id)
             pings_qs = pings_qs.filter(teacher_id=parsed_teacher_id)
             incidents_qs = incidents_qs.filter(teacher_id=parsed_teacher_id)
@@ -533,7 +533,15 @@ def get_campus_audit_history(*, user, request=None) -> dict:
     }
 
 
-def get_loafing_incidents_queryset(*, user, incident_type: str = "", status_filter: str = "", date_str: str = ""):
+def get_loafing_incidents_queryset(
+    *,
+    user,
+    incident_type: str = "",
+    status_filter: str = "",
+    date_str: str = "",
+    date_from: str = "",
+    date_to: str = "",
+):
     qs = LoafingIncident.objects.select_related(
         "teacher",
         "teacher__user",
@@ -569,6 +577,20 @@ def get_loafing_incidents_queryset(*, user, incident_type: str = "", status_filt
         if parsed_day is not None:
             day_start, day_end = local_day_bounds(parsed_day)
             qs = qs.filter(detected_at__gte=day_start, detected_at__lt=day_end)
+        else:
+            return qs.none()
+    if date_from:
+        parsed_from = parse_local_date(date_from)
+        if parsed_from is not None:
+            from_start, _ = local_day_bounds(parsed_from)
+            qs = qs.filter(detected_at__gte=from_start)
+        else:
+            return qs.none()
+    if date_to:
+        parsed_to = parse_local_date(date_to)
+        if parsed_to is not None:
+            _, to_end = local_day_bounds(parsed_to)
+            qs = qs.filter(detected_at__lt=to_end)
         else:
             return qs.none()
     return qs

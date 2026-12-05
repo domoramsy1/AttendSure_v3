@@ -20,9 +20,9 @@ class StudentSerializer(serializers.ModelSerializer):
     full_name = serializers.CharField(read_only=True)
     sex = serializers.CharField(source="gender", required=False)
     birthdate = serializers.DateField(source="birth_date", required=False)
-    barangay = serializers.CharField(required=False, allow_blank=True, default="")
-    municipality_city = serializers.CharField(required=False, allow_blank=True, default="")
-    province = serializers.CharField(required=False, allow_blank=True, default="")
+    barangay = serializers.CharField(required=False, allow_blank=True)
+    municipality_city = serializers.CharField(required=False, allow_blank=True)
+    province = serializers.CharField(required=False, allow_blank=True)
     photo = FlexibleImageField(required=False, allow_null=True)
     photo_url = serializers.SerializerMethodField()
     remove_photo = serializers.BooleanField(required=False, write_only=True, default=False)
@@ -90,17 +90,38 @@ class StudentSerializer(serializers.ModelSerializer):
 
     def to_internal_value(self, data):
         mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
-        raw_gender = mutable.get("gender") if "gender" in mutable else mutable.get("sex")
-        if raw_gender is not None:
+        empty_vals = ("", "null", "none", "undefined")
+
+        if "gender" in mutable:
+            raw_gender = mutable.get("gender")
+            mutable.pop("sex", None)
+        elif "sex" in mutable:
+            raw_gender = mutable.pop("sex")
+        else:
+            raw_gender = None
+        if raw_gender is not None and str(raw_gender).strip() != "":
             g_upper = str(raw_gender).strip().upper()
             normalized_g = "Female" if g_upper in ("F", "FEMALE") else "Male"
             mutable["gender"] = normalized_g
-            mutable.pop("sex", None)
+        elif "gender" in mutable and str(mutable["gender"] or "").strip() == "":
+            mutable.pop("gender", None)
 
         if "birth_date" not in mutable and "birthdate" in mutable:
             mutable["birth_date"] = mutable.pop("birthdate")
         else:
             mutable.pop("birthdate", None)
+        if "birth_date" in mutable and str(mutable["birth_date"] or "").strip().lower() in empty_vals:
+            if self.instance:
+                mutable.pop("birth_date", None)
+            else:
+                mutable["birth_date"] = None
+
+        if "section_id" not in mutable and "section" in mutable:
+            mutable["section_id"] = mutable.pop("section")
+        else:
+            mutable.pop("section", None)
+        if "section_id" in mutable and str(mutable["section_id"] or "").strip().lower() in empty_vals:
+            mutable["section_id"] = None
 
         if "enrollment_status" in mutable:
             raw_es = str(mutable["enrollment_status"] or "").strip().upper()
@@ -170,13 +191,17 @@ class StudentSerializer(serializers.ModelSerializer):
         return sign_student_qr(obj.lrn, obj.qr_token)
 
     def _active_enrollment(self, obj):
+        active_sy_fallback = None
         fallback = None
         for enr in obj.enrollments.all():
             if enr.section:
-                if enr.section.school_year and enr.section.school_year.is_active:
+                is_active_sy = bool(enr.section.school_year and enr.section.school_year.is_active)
+                if is_active_sy and enr.status in ("ENROLLED", "TRANSFERRED_IN"):
                     return enr
+                if is_active_sy and active_sy_fallback is None:
+                    active_sy_fallback = enr
                 fallback = fallback or enr
-        return fallback
+        return active_sy_fallback or fallback
 
     def get_current_section(self, obj) -> str:
         enr = self._active_enrollment(obj)
@@ -260,6 +285,8 @@ class StudentSerializer(serializers.ModelSerializer):
             section_id=section_id,
             enrollment_status=enrollment_status,
         )
+        if getattr(instance, "_prefetched_objects_cache", None):
+            instance._prefetched_objects_cache = {}
         return instance
 
 
@@ -293,6 +320,21 @@ class EnrollmentSerializer(serializers.ModelSerializer):
         ]
         extra_kwargs = {"enrolled_date": {"required": False}}
         validators = []
+
+    def to_internal_value(self, data):
+        mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
+        empty_vals = ("", "null", "none", "undefined")
+        if "enrolled_date" in mutable and str(mutable["enrolled_date"] or "").strip().lower() not in empty_vals:
+            mutable.pop("enrollment_date", None)
+        elif "enrollment_date" in mutable and str(mutable["enrollment_date"] or "").strip().lower() not in empty_vals:
+            mutable["enrolled_date"] = mutable.pop("enrollment_date")
+        else:
+            mutable.pop("enrollment_date", None)
+            if "enrolled_date" in mutable and str(mutable["enrolled_date"] or "").strip().lower() in empty_vals:
+                mutable.pop("enrolled_date", None)
+        if "status_date" in mutable and str(mutable["status_date"] or "").strip().lower() in empty_vals:
+            mutable["status_date"] = None
+        return super().to_internal_value(mutable)
 
     def validate(self, attrs):
         student = attrs.get("student") or (self.instance.student if self.instance else None)

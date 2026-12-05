@@ -9,6 +9,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from django.utils.html import strip_tags
@@ -152,11 +153,26 @@ class LoginView(APIView):
             or ""
         ).strip()[:150]
         password = str(request.data.get("password") or "")
+        device_id = str(
+            request.data.get("device_id")
+            or request.data.get("client_device_id")
+            or request.META.get("HTTP_X_DEVICE_ID")
+            or ""
+        ).strip()[:128]
+        device_model = str(request.data.get("device_model") or "").strip()[:100]
+        client_platform = str(
+            request.data.get("client_platform")
+            or request.META.get("HTTP_X_CLIENT_PLATFORM")
+            or ""
+        ).strip()[:32]
 
         payload = authenticate_with_identifier(
             identifier=identifier,
             password=password,
             request=request,
+            device_id=device_id,
+            device_model=device_model,
+            client_platform=client_platform,
         )
         user_id = payload.get("user", {}).get("id")
         # Return short-lived JWT access token under both `access` and `token` (no permanent DRF tokens)
@@ -731,9 +747,18 @@ class TeacherProfileViewSet(AuditedModelViewSet):
                 | Q(department__name__icontains=search)
             )
 
+        department = str(self.request.query_params.get("department") or "").strip()[:100]
+        if department and department.upper() != "ALL":
+            if department.isascii() and department.isdigit():
+                qs = qs.filter(department_id=int(department))
+            else:
+                qs = qs.filter(department__name__iexact=department)
+
         active_only = str(self.request.query_params.get("is_active") or "").strip().lower()
         if active_only in ("1", "true", "yes"):
             qs = qs.filter(user__is_active=True)
+        elif active_only in ("0", "false", "no"):
+            qs = qs.filter(user__is_active=False)
 
         return qs
 
@@ -751,6 +776,37 @@ class TeacherProfileViewSet(AuditedModelViewSet):
                     request,
                     message="Only System Admins can add, edit, or delete teacher records.",
                 )
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.user_id == request.user.id:
+            raise AppError(
+                "CANNOT_DELETE_SELF",
+                "You cannot delete your own active teacher profile.",
+                400,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    def perform_destroy(self, instance):
+        from .services import _blacklist_user_refresh_tokens
+        from common.cache_utils import bump_cache_version
+
+        table_name = instance._meta.db_table
+        record_id = instance.pk or 0
+        linked_user = instance.user
+        with transaction.atomic():
+            if linked_user is not None:
+                _blacklist_user_refresh_tokens(linked_user)
+                linked_user.delete()
+            else:
+                instance.delete()
+        bump_cache_version("school", "attendance", "campus", "dtr")
+        record_audit_log(
+            request=self.request,
+            table_name=table_name,
+            record_id=record_id,
+            action="DELETE",
+        )
 
     @action(
         detail=True,
@@ -800,7 +856,16 @@ class UserAccountViewSet(AuditedModelViewSet):
                 | Q(first_name__icontains=search)
                 | Q(last_name__icontains=search)
                 | Q(email__icontains=search)
+                | Q(teacher_profile__employee_id__icontains=search)
             )
+        role_filter = str(self.request.query_params.get("role") or "").strip().upper()
+        if role_filter in ALLOWED_ROLES:
+            qs = qs.filter(profile__role=role_filter)
+        active_param = str(self.request.query_params.get("is_active") or "").strip().lower()
+        if active_param in ("1", "true", "yes"):
+            qs = qs.filter(is_active=True)
+        elif active_param in ("0", "false", "no"):
+            qs = qs.filter(is_active=False)
         return qs
 
     def check_permissions(self, request):

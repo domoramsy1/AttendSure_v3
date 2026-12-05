@@ -116,6 +116,8 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
   const isMountedRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
 
+  const passesCacheKey = `${PASSES_CACHE_KEY}_${user?.id ?? 'anon'}`;
+
   const fetchPasses = useCallback(
     async (silent = false) => {
       abortRef.current?.abort();
@@ -126,7 +128,7 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
         if (isMountedRef.current) setLoading(true);
         try {
           const [cached, base] = await Promise.all([
-            AsyncStorage.getItem(PASSES_CACHE_KEY),
+            AsyncStorage.getItem(passesCacheKey),
             getServerBaseUrl(),
           ]);
           if (isMountedRef.current && !controller.signal.aborted) {
@@ -162,7 +164,7 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
               ? data.results
               : [];
           setPasses(list);
-          AsyncStorage.setItem(PASSES_CACHE_KEY, JSON.stringify(list)).catch(() => {});
+          AsyncStorage.setItem(passesCacheKey, JSON.stringify(list)).catch(() => {});
         }
 
         if (stuRes.status === 'fulfilled' && stuRes.value?.data) {
@@ -188,7 +190,7 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
         }
       }
     },
-    [allowStudentPass, isLeader]
+    [allowStudentPass, isLeader, passesCacheKey]
   );
 
   useEffect(() => {
@@ -455,6 +457,7 @@ export const GatePassScreen: React.FC<GatePassScreenProps> = ({ onBack }) => {
   };
 
   const handleIssueSubmit = async () => {
+    if (submitting) return;
     let parsedStudentId: number | null = null;
     if (!editingPass && passScope === 'STUDENT') {
       const cleanId = cleanText(form.student_id, 12);

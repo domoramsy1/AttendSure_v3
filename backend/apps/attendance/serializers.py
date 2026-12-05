@@ -208,6 +208,7 @@ class ExitPassSerializer(serializers.ModelSerializer):
         if not mutable.get("teacher") and "teacher_id" in mutable:
             if str(mutable["teacher_id"]).strip().lower() not in empty_vals:
                 mutable["teacher"] = mutable["teacher_id"]
+        mutable.pop("teacher_id", None)
 
         if "enrollment" in mutable and str(mutable["enrollment"]).strip().lower() in empty_vals:
             mutable["enrollment"] = None
@@ -217,10 +218,29 @@ class ExitPassSerializer(serializers.ModelSerializer):
         if "student_id" in mutable and str(mutable["student_id"]).strip().lower() in empty_vals:
             mutable["student_id"] = None
 
+        if "issued_at" in mutable and str(mutable["issued_at"] or "").strip().lower() not in empty_vals:
+            mutable.pop("valid_from", None)
+        elif "valid_from" in mutable and str(mutable["valid_from"] or "").strip().lower() not in empty_vals:
+            mutable["issued_at"] = mutable.pop("valid_from")
+        else:
+            mutable.pop("valid_from", None)
+            if "issued_at" in mutable and str(mutable["issued_at"] or "").strip().lower() in empty_vals:
+                mutable.pop("issued_at", None)
+
+        if "valid_until" in mutable and str(mutable["valid_until"] or "").strip().lower() not in empty_vals:
+            mutable.pop("valid_to", None)
+        elif "valid_to" in mutable and str(mutable["valid_to"] or "").strip().lower() not in empty_vals:
+            mutable["valid_until"] = mutable.pop("valid_to")
+        else:
+            mutable.pop("valid_to", None)
+            if "valid_until" in mutable and str(mutable["valid_until"] or "").strip().lower() in empty_vals:
+                mutable.pop("valid_until", None)
+
         if "pass_scope" not in mutable and "bearer_type" in mutable:
             raw_scope = str(mutable["bearer_type"]).strip().upper()
             if raw_scope in ("STUDENT", "TEACHER"):
                 mutable["pass_scope"] = raw_scope
+        mutable.pop("bearer_type", None)
 
         if "attachment" not in mutable and "proof_file" in mutable:
             mutable["attachment"] = mutable["proof_file"]
@@ -318,14 +338,59 @@ class ExitPassSerializer(serializers.ModelSerializer):
         return ExitPass.objects.create(**validated_data, issued_by=user)
 
     def update(self, instance, validated_data):
-        validated_data.pop("student_id", None)
+        request = self.context.get("request")
+        user = request.user if request else None
+        leader = is_school_leader(user) if user else False
+        own_teacher = resolve_teacher_for_user(user) if user else None
+
+        student_id = validated_data.pop("student_id", None)
         clear_proof = bool(validated_data.pop("clear_proof", False))
         if clear_proof and not validated_data.get("attachment"):
             validated_data["attachment"] = None
+
+        if student_id and "enrollment" not in validated_data:
+            enrollment = (
+                Enrollment.objects.select_related("student", "section")
+                .filter(student_id=student_id, status__in=ACTIVE_ENROLLMENT_STATUSES)
+                .order_by("-section__school_year__is_active", "-id")
+                .first()
+            )
+            if not enrollment:
+                raise serializers.ValidationError(
+                    {"student_id": "Selected student is not enrolled in an active class."}
+                )
+            validated_data["enrollment"] = enrollment
+
         if validated_data.get("enrollment") is not None:
+            new_enrollment = validated_data["enrollment"]
+            if user and not leader and (
+                not own_teacher
+                or not own_teacher.can_handle_classes
+                or new_enrollment.id not in get_teacher_enrollment_ids(own_teacher)
+            ):
+                raise AppError(
+                    "FORBIDDEN",
+                    "You can only assign student exit passes to students in your assigned classes.",
+                    403,
+                )
             validated_data["pass_scope"] = "STUDENT"
             validated_data["teacher"] = None
         elif validated_data.get("teacher") is not None:
+            new_teacher = validated_data["teacher"]
+            if user and not leader and (not own_teacher or new_teacher.id != own_teacher.id):
+                raise AppError(
+                    "FORBIDDEN",
+                    "You can only request a teacher locator slip for yourself.",
+                    403,
+                )
             validated_data["pass_scope"] = "TEACHER"
             validated_data["enrollment"] = None
+        else:
+            # Preserve existing XOR bearer relationship on metadata-only edits
+            validated_data.pop("pass_scope", None)
+            if validated_data.get("enrollment") is None and instance.enrollment_id is not None:
+                validated_data.pop("enrollment", None)
+            if validated_data.get("teacher") is None and instance.teacher_id is not None:
+                validated_data.pop("teacher", None)
+
         return super().update(instance, validated_data)

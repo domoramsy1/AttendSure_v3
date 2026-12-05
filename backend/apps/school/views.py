@@ -10,6 +10,7 @@ from rest_framework.views import APIView
 from apps.accounts.models import TeacherProfile
 from common.audit import AuditedModelViewSet, record_audit_log
 from common.cache_utils import bump_cache_version
+from common.exceptions import AppError
 from common.permissions import IsSystemAdminOrReadOnly, IsTeacherOrLeader, is_system_admin
 from common.sorting import sort_sections
 from .models import GradeLevel, Room, SchoolHoliday, SchoolSettings, SchoolYear, Section, Subject
@@ -258,17 +259,47 @@ class GradeLevelViewSet(AuditedModelViewSet):
     serializer_class = GradeLevelSerializer
     permission_classes = [permissions.IsAuthenticated, IsSystemAdminOrReadOnly]
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.sections.exists():
+            raise AppError(
+                "GRADE_LEVEL_IN_USE",
+                "Cannot delete this grade level because sections are still assigned to it.",
+                409,
+            )
+        return super().destroy(request, *args, **kwargs)
+
 
 class SchoolYearViewSet(AuditedModelViewSet):
     queryset = SchoolYear.objects.order_by("-start_date")
     serializer_class = SchoolYearSerializer
     permission_classes = [permissions.IsAuthenticated, IsSystemAdminOrReadOnly]
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.sections.exists():
+            raise AppError(
+                "SCHOOL_YEAR_IN_USE",
+                "Cannot delete this school year because sections and student records are still linked to it.",
+                409,
+            )
+        return super().destroy(request, *args, **kwargs)
+
 
 class SubjectViewSet(AuditedModelViewSet):
     queryset = Subject.objects.select_related("grade_level").order_by("code")
     serializer_class = SubjectSerializer
     permission_classes = [permissions.IsAuthenticated, IsSystemAdminOrReadOnly]
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.class_periods.exists():
+            raise AppError(
+                "SUBJECT_IN_USE",
+                "Cannot delete this subject because active or saved class schedules still use it.",
+                409,
+            )
+        return super().destroy(request, *args, **kwargs)
 
 
 class SectionViewSet(AuditedModelViewSet):
@@ -304,6 +335,7 @@ class SectionViewSet(AuditedModelViewSet):
 
     def perform_create(self, serializer):
         instance = serializer.save()
+        bump_cache_version("school", "attendance", "campus", "dtr")
         extra = {"allow_multiple_advisories": True} if getattr(serializer, "_allow_multiple_advisories_used", False) else None
         record_audit_log(
             request=self.request,
@@ -317,6 +349,7 @@ class SectionViewSet(AuditedModelViewSet):
     def perform_update(self, serializer):
         changed = list(serializer.validated_data.keys())
         instance = serializer.save()
+        bump_cache_version("school", "attendance", "campus", "dtr")
         extra = {"allow_multiple_advisories": True} if getattr(serializer, "_allow_multiple_advisories_used", False) else None
         record_audit_log(
             request=self.request,
@@ -327,17 +360,35 @@ class SectionViewSet(AuditedModelViewSet):
             new_data=extra,
         )
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.enrollments.filter(
+            status__in=["ENROLLED", "TRANSFERRED_IN"],
+            student__is_active=True,
+        ).exists():
+            raise AppError(
+                "SECTION_HAS_STUDENTS",
+                "Cannot delete this section while active students are still enrolled in it. Move or update the students first.",
+                409,
+            )
+        return super().destroy(request, *args, **kwargs)
+
 
 class ClassPeriodViewSet(AuditedModelViewSet):
     serializer_class = ClassPeriodSerializer
     permission_classes = [permissions.IsAuthenticated, IsSystemAdminOrReadOnly]
 
     def get_queryset(self):
-        sec_id = self.request.query_params.get("section_id") or self.request.query_params.get("section")
-        return get_class_periods_for_user(
-            self.request.user,
-            int(sec_id) if (sec_id and str(sec_id).isascii() and str(sec_id).isdigit()) else None,
+        sec_id = _parse_optional_int(
+            self.request.query_params.get("section_id") or self.request.query_params.get("section")
         )
+        qs = get_class_periods_for_user(self.request.user, sec_id)
+        teacher_id = _parse_optional_int(
+            self.request.query_params.get("teacher_id") or self.request.query_params.get("teacher")
+        )
+        if teacher_id:
+            qs = qs.filter(teacher_id=teacher_id)
+        return qs
 
 
 def _parse_optional_int(raw) -> int | None:

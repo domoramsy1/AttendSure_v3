@@ -13,7 +13,7 @@
  * File: mobile/src/services/biometricService.ts
  */
 
-import { Platform } from 'react-native';
+import { AppState, Platform, type AppStateStatus } from 'react-native';
 import { Buffer } from 'buffer';
 import type * as LocalAuthenticationType from 'expo-local-authentication';
 import type * as SecureStoreType from 'expo-secure-store';
@@ -22,6 +22,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { getOrCreateDeviceUuid } from './deviceService';
+import { getServerNowMs } from '../utils/formatters';
 
 function getLocalAuth(): typeof LocalAuthenticationType | null {
   try {
@@ -70,12 +71,37 @@ const SECURE_STORAGE_REQUIRED_MESSAGE =
   'Secure device storage is required on this phone to protect your Time In security key. Please make sure your phone screen lock is turned on, restart AttendSure, and try again.';
 const SECURE_RANDOM_REQUIRED_MESSAGE =
   'This phone could not create a secure random security key. Please update or reinstall AttendSure and try again.';
+const LOCK_SCREEN_STALLED_MESSAGE =
+  'Your phone lock screen did not send back a confirmation in time. Tap the button to try again, or use Fingerprint / Face Unlock if available on your phone.';
+
+const STORAGE_OP_TIMEOUT_MS = 6000;
+const ENROLLED_CHECK_TIMEOUT_MS = 4000;
+const AUTH_OVERALL_TIMEOUT_MS = 45000;
+const AUTH_POST_RESUME_TIMEOUT_MS = 5000;
 
 class BiometricSecurityError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'BiometricSecurityError';
   }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new BiometricSecurityError(timeoutMessage));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 function sanitizeKeySegment(userId: string | number): string {
@@ -108,6 +134,88 @@ function utf8Bytes(text: string): Uint8Array {
 }
 
 /**
+ * Safely cancels any lingering native Android/iOS lock-screen prompt so the next
+ * Time In / Time Out attempt never hangs or returns `app_cancel`.
+ */
+export async function cancelPhoneLockPrompt(): Promise<void> {
+  if (Platform.OS === 'web') return;
+  const LocalAuthentication = getLocalAuth();
+  if (LocalAuthentication && typeof LocalAuthentication.cancelAuthenticate === 'function') {
+    await LocalAuthentication.cancelAuthenticate().catch(() => {});
+  }
+}
+
+/**
+ * Runs LocalAuthentication.authenticateAsync with an Android post-resume deadlock guard
+ * and an overall ceiling timer. On some Android phones using PIN/Pattern/Password,
+ * ConfirmDeviceCredentialActivity closes and returns to the app without settling the
+ * native promise; this guard releases the stuck prompt cleanly instead of spinning forever.
+ */
+async function authenticateWithDeadlockGuard(
+  LocalAuthentication: typeof LocalAuthenticationType,
+  options: LocalAuthenticationType.LocalAuthenticationOptions
+): Promise<LocalAuthenticationType.LocalAuthenticationResult> {
+  return new Promise<LocalAuthenticationType.LocalAuthenticationResult>((resolve) => {
+    let settled = false;
+    let leftForeground = false;
+    let postResumeTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      clearTimeout(overallTimer);
+      if (postResumeTimer) {
+        clearTimeout(postResumeTimer);
+        postResumeTimer = null;
+      }
+      appStateSub.remove();
+    };
+
+    const finish = (result: LocalAuthenticationType.LocalAuthenticationResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const triggerTimeoutRecovery = (errorCode: string) => {
+      if (settled) return;
+      if (typeof LocalAuthentication.cancelAuthenticate === 'function') {
+        void LocalAuthentication.cancelAuthenticate().catch(() => {});
+      }
+      finish({ success: false, error: errorCode } as LocalAuthenticationType.LocalAuthenticationResult);
+    };
+
+    const overallTimer = setTimeout(() => {
+      triggerTimeoutRecovery('timeout');
+    }, AUTH_OVERALL_TIMEOUT_MS);
+
+    const appStateSub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      if (settled) return;
+      if (nextState === 'background' || nextState === 'inactive') {
+        leftForeground = true;
+        if (postResumeTimer) {
+          clearTimeout(postResumeTimer);
+          postResumeTimer = null;
+        }
+      } else if (nextState === 'active' && leftForeground) {
+        // User just returned from the OS lock screen; if native callback does not fire within 5s, recover cleanly
+        if (postResumeTimer) clearTimeout(postResumeTimer);
+        postResumeTimer = setTimeout(() => {
+          triggerTimeoutRecovery('lock_screen_stalled');
+        }, AUTH_POST_RESUME_TIMEOUT_MS);
+      }
+    });
+
+    LocalAuthentication.authenticateAsync(options)
+      .then((res) => {
+        finish(res);
+      })
+      .catch(() => {
+        finish({ success: false, error: 'unknown' } as LocalAuthenticationType.LocalAuthenticationResult);
+      });
+  });
+}
+
+/**
  * Checks the enrolled phone security level using getEnrolledLevelAsync() so phones
  * without a physical fingerprint sensor (PIN / Pattern / Password only) work seamlessly.
  */
@@ -137,7 +245,11 @@ export async function checkPhoneLockCapability(): Promise<PhoneLockCapability> {
       };
     }
 
-    const securityLevel = await LocalAuthentication.getEnrolledLevelAsync();
+    const securityLevel = await withTimeout(
+      LocalAuthentication.getEnrolledLevelAsync(),
+      ENROLLED_CHECK_TIMEOUT_MS,
+      NO_LOCK_SETUP_MESSAGE
+    );
 
     if (securityLevel === LocalAuthentication.SecurityLevel.NONE) {
       return {
@@ -196,8 +308,13 @@ async function getOrCreateTeacherEd25519PrivateKey(
 
   let existingSecure: string | null = null;
   try {
-    existingSecure = await SecureStore.getItemAsync(storeKey);
-  } catch {
+    existingSecure = await withTimeout(
+      SecureStore.getItemAsync(storeKey),
+      STORAGE_OP_TIMEOUT_MS,
+      SECURE_STORAGE_REQUIRED_MESSAGE
+    );
+  } catch (err) {
+    if (err instanceof BiometricSecurityError) throw err;
     throw new BiometricSecurityError(SECURE_STORAGE_REQUIRED_MESSAGE);
   }
 
@@ -216,10 +333,15 @@ async function getOrCreateTeacherEd25519PrivateKey(
     const decoded = hexToBytes(existingLegacy);
     if (decoded) {
       try {
-        await SecureStore.setItemAsync(storeKey, existingLegacy, {
-          keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-        });
-      } catch {
+        await withTimeout(
+          SecureStore.setItemAsync(storeKey, existingLegacy, {
+            keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+          }),
+          STORAGE_OP_TIMEOUT_MS,
+          SECURE_STORAGE_REQUIRED_MESSAGE
+        );
+      } catch (err) {
+        if (err instanceof BiometricSecurityError) throw err;
         throw new BiometricSecurityError(SECURE_STORAGE_REQUIRED_MESSAGE);
       }
       await AsyncStorage.removeItem(storeKey).catch(() => {});
@@ -230,8 +352,13 @@ async function getOrCreateTeacherEd25519PrivateKey(
 
   let randomSeed: Uint8Array;
   try {
-    randomSeed = await Crypto.getRandomBytesAsync(32);
-  } catch {
+    randomSeed = await withTimeout(
+      Crypto.getRandomBytesAsync(32),
+      STORAGE_OP_TIMEOUT_MS,
+      SECURE_RANDOM_REQUIRED_MESSAGE
+    );
+  } catch (err) {
+    if (err instanceof BiometricSecurityError) throw err;
     throw new BiometricSecurityError(SECURE_RANDOM_REQUIRED_MESSAGE);
   }
   if (!(randomSeed instanceof Uint8Array) || randomSeed.length !== 32) {
@@ -240,10 +367,15 @@ async function getOrCreateTeacherEd25519PrivateKey(
 
   const seedHex = bytesToHex(randomSeed);
   try {
-    await SecureStore.setItemAsync(storeKey, seedHex, {
-      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-    });
-  } catch {
+    await withTimeout(
+      SecureStore.setItemAsync(storeKey, seedHex, {
+        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+      }),
+      STORAGE_OP_TIMEOUT_MS,
+      SECURE_STORAGE_REQUIRED_MESSAGE
+    );
+  } catch (err) {
+    if (err instanceof BiometricSecurityError) throw err;
     throw new BiometricSecurityError(SECURE_STORAGE_REQUIRED_MESSAGE);
   }
 
@@ -262,6 +394,8 @@ function mapAuthErrorToPlainEnglish(errorCode?: string): string {
       return NO_LOCK_SETUP_MESSAGE;
     case 'lockout':
       return 'Too many failed tries. Unlock your phone and try again.';
+    case 'lock_screen_stalled':
+      return LOCK_SCREEN_STALLED_MESSAGE;
     case 'timeout':
       return 'Verification timed out. Tap the button and confirm your phone lock again.';
     default:
@@ -272,12 +406,13 @@ function mapAuthErrorToPlainEnglish(errorCode?: string): string {
 /**
  * Verifies the teacher using their phone's built-in Fingerprint/Face OR Screen Lock
  * (PIN / Pattern / Password), then signs `userId:deviceId:timestampMs:action[:nonce]`
- * with the phone's SecureStore Ed25519 private key.
+ * with the phone's SecureStore Ed25519 private key using school server time.
  */
 export async function verifyTeacherBiometricProof(
   userId: string | number,
   action: CheckInProofAction,
-  serverChallengeNonce?: string | null
+  serverChallengeNonce?: string | null,
+  serverNowMs?: number | null
 ): Promise<BiometricProofResult> {
   if (Platform.OS === 'web') {
     return {
@@ -296,7 +431,11 @@ export async function verifyTeacherBiometricProof(
       };
     }
 
-    const securityLevel = await LocalAuthentication.getEnrolledLevelAsync();
+    const securityLevel = await withTimeout(
+      LocalAuthentication.getEnrolledLevelAsync(),
+      ENROLLED_CHECK_TIMEOUT_MS,
+      NO_LOCK_SETUP_MESSAGE
+    );
 
     if (securityLevel === LocalAuthentication.SecurityLevel.NONE) {
       return {
@@ -310,7 +449,7 @@ export async function verifyTeacherBiometricProof(
         ? 'BIOMETRIC'
         : 'DEVICE_PIN_OR_PATTERN';
 
-    const authResult = await LocalAuthentication.authenticateAsync({
+    const authResult = await authenticateWithDeadlockGuard(LocalAuthentication, {
       promptMessage:
         action === 'TIME_OUT'
           ? 'Verify your identity to Time Out'
@@ -327,14 +466,22 @@ export async function verifyTeacherBiometricProof(
 
     const [privateKeyBytes, deviceUuid] = await Promise.all([
       getOrCreateTeacherEd25519PrivateKey(userId),
-      getOrCreateDeviceUuid(),
+      withTimeout(
+        getOrCreateDeviceUuid(),
+        STORAGE_OP_TIMEOUT_MS,
+        'Could not read your phone ID in time. Please restart AttendSure and try again.'
+      ),
     ]);
 
     const publicKeyBytes = ed25519.getPublicKey(privateKeyBytes);
     const publicKeyHex = bytesToHex(publicKeyBytes);
     const keyId = bytesToHex(sha256(publicKeyBytes));
 
-    const timestampMs = Date.now();
+    // Sign using server-synchronized epoch time so drifted phone clocks never expire the 2-minute window
+    const timestampMs =
+      typeof serverNowMs === 'number' && Number.isFinite(serverNowMs) && serverNowMs > 0
+        ? Math.round(serverNowMs)
+        : Math.round(getServerNowMs());
     const cleanUserId = String(userId ?? '').trim();
     const cleanAction = String(action).trim().toUpperCase();
     const cleanNonce = String(serverChallengeNonce || '').trim();

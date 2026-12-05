@@ -330,6 +330,7 @@ export const SchedulesTab: React.FC = () => {
         try {
           await apiClient.delete(`${API_ROUTES.school.periods}${id}/`);
           setSchedules((prev) => prev.filter((item) => item.id !== id));
+          setSelectedPeriodIds((prev) => prev.filter((pid) => pid !== id));
           showAlert({
             title: 'Schedule Removed',
             message: `Schedule ${code} was deleted successfully.`,

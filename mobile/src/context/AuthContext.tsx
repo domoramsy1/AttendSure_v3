@@ -9,6 +9,7 @@
  */
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   apiClient,
@@ -23,6 +24,8 @@ import {
 } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
 import { stopPassivePresenceTracking } from '../services/backgroundLocation';
+import { getOrCreateDeviceUuid } from '../services/deviceService';
+import { getRealDeviceModel } from '../services/telemetryService';
 
 const USER_CACHE_KEY = 'attendsure_user_profile';
 const ALLOWED_ROLES = new Set(['ADMIN', 'PRINCIPAL', 'DEPT_HEAD', 'TEACHER']);
@@ -282,10 +285,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Please enter both username and password.');
     }
 
-    const res = await apiClient.post(ENDPOINTS.LOGIN, {
-      username: cleanUsername,
-      password: cleanPassword,
-    });
+    const isNativeMobile = Platform.OS === 'android' || Platform.OS === 'ios';
+    let devicePayload: Record<string, string> = {};
+    if (isNativeMobile) {
+      const hardwareDeviceId = (await getOrCreateDeviceUuid()).trim();
+      if (!hardwareDeviceId) {
+        throw new Error('Could not read your phone ID. Please restart AttendSure and try again.');
+      }
+      const deviceModel = getRealDeviceModel();
+      devicePayload = {
+        device_id: hardwareDeviceId,
+        client_platform: Platform.OS,
+        ...(deviceModel ? { device_model: deviceModel } : {}),
+      };
+    }
+
+    const res = await apiClient.post(
+      ENDPOINTS.LOGIN,
+      {
+        username: cleanUsername,
+        password: cleanPassword,
+        ...devicePayload,
+      },
+      devicePayload.device_id
+        ? {
+            headers: {
+              'X-Device-ID': devicePayload.device_id,
+              'X-Client-Platform': Platform.OS,
+            },
+          }
+        : undefined
+    );
 
     const d = res.data || {};
     // Standardized on JWT access + refresh tokens

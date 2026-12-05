@@ -12,6 +12,8 @@
  * 3. Scheduled Class Period start
  */
 
+import { getManilaDateString, getManilaParts, getServerNow } from './timeFormat';
+
 export type AlarmKind = 'TIME_IN' | 'TIME_OUT' | 'CLASS_PERIOD';
 
 export interface ActiveAlarmEvent {
@@ -175,11 +177,8 @@ export function setWebAlarmsEnabled(enabled: boolean): void {
   } catch {}
 }
 
-export function getLocalDateStamp(dateObj: Date = new Date()): string {
-  const y = dateObj.getFullYear();
-  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
-  const d = String(dateObj.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+export function getLocalDateStamp(dateObj: Date = getServerNow()): string {
+  return getManilaDateString(dateObj);
 }
 
 export function getDismissedAlarmIds(dateStamp: string): Set<string> {
@@ -251,12 +250,13 @@ export function periodRunsToday(dayOfWeek: string | undefined, jsDay: number): b
 
 export function evaluateDueWebAlarm(
   snapshot: AlarmScheduleSnapshot,
-  now: Date = new Date()
+  now: Date = getServerNow()
 ): ActiveAlarmEvent | null {
   const dateStamp = getLocalDateStamp(now);
   const dismissed = getDismissedAlarmIds(dateStamp);
-  const nowMins = now.getHours() * 60 + now.getMinutes();
-  const jsDay = now.getDay();
+  const manila = getManilaParts(now);
+  const nowMins = manila.hour * 60 + manila.minute;
+  const jsDay = manila.dayOfWeek;
   const isWeekday = jsDay >= 1 && jsDay <= 5;
 
   // 1. Teacher TIME IN reminder (weekdays, if not timed in yet, within [start, start + 2 min])
@@ -323,8 +323,8 @@ export function evaluateDueWebAlarm(
 }
 
 export function buildTestWebAlarm(kind: AlarmKind): ActiveAlarmEvent {
-  const now = new Date();
-  const timeLabel = formatMinutes12h(now.getHours() * 60 + now.getMinutes());
+  const manila = getManilaParts(getServerNow());
+  const timeLabel = formatMinutes12h(manila.hour * 60 + manila.minute);
   if (kind === 'TIME_IN') {
     return {
       id: `TEST_TIME_IN_${Date.now()}`,

@@ -68,8 +68,7 @@ def sync_student_enrollment(
             existing.section = sec
             if clean_status:
                 existing.status = clean_status
-                if clean_status != "ENROLLED":
-                    existing.status_date = timezone.localdate()
+                existing.status_date = None if clean_status == "ENROLLED" else timezone.localdate()
             existing.save(update_fields=["section", "status", "status_date", "updated_at"])
             return existing
         return Enrollment.objects.create(
@@ -88,8 +87,7 @@ def sync_student_enrollment(
         )
         if latest:
             latest.status = clean_status
-            if clean_status != "ENROLLED":
-                latest.status_date = timezone.localdate()
+            latest.status_date = None if clean_status == "ENROLLED" else timezone.localdate()
             latest.save(update_fields=["status", "status_date", "updated_at"])
             return latest
     return None

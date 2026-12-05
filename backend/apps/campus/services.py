@@ -54,20 +54,53 @@ VALID_PING_SOURCES = {"FOREGROUND", "BACKGROUND_TASK", "OFFLINE_QUEUE"}
 def update_campus_boundary(
     *,
     request,
-    campus_name: str = "Main Campus",
-    center_latitude: float,
-    center_longitude: float,
-    radius_meters: int = 150,
-    loafing_grace_minutes: int = 10,
+    campus_name: str | None = None,
+    center_latitude: float | None = None,
+    center_longitude: float | None = None,
+    radius_meters: int | None = None,
+    loafing_grace_minutes: int | None = None,
     duty_start_time: dt_time | None = None,
     duty_end_time: dt_time | None = None,
-    enforce_geofence_checkin: bool = True,
+    enforce_geofence_checkin: bool | None = None,
 ) -> CampusBoundary:
+    existing_active = (
+        CampusBoundary.objects.filter(is_active=True).order_by("id").first()
+        or CampusBoundary.objects.order_by("id").first()
+    )
+    resolved_lat = (
+        center_latitude
+        if center_latitude is not None
+        else (float(existing_active.center_latitude) if existing_active else None)
+    )
+    resolved_lon = (
+        center_longitude
+        if center_longitude is not None
+        else (float(existing_active.center_longitude) if existing_active else None)
+    )
+    if resolved_lat is None or resolved_lon is None:
+        raise AppError("INVALID_COORDINATES", "Campus latitude and longitude are required.", 400)
+
+    resolved_rad = (
+        radius_meters
+        if radius_meters is not None
+        else (int(existing_active.radius_meters) if existing_active else 150)
+    )
+    resolved_grace = (
+        loafing_grace_minutes
+        if loafing_grace_minutes is not None
+        else (int(existing_active.loafing_grace_minutes) if existing_active else 10)
+    )
+    resolved_enforce = (
+        bool(enforce_geofence_checkin)
+        if enforce_geofence_checkin is not None
+        else (bool(existing_active.enforce_geofence_checkin) if existing_active else True)
+    )
+
     try:
-        lat_val = float(center_latitude)
-        lon_val = float(center_longitude)
-        rad_val = int(radius_meters)
-        grace_val = int(loafing_grace_minutes)
+        lat_val = float(resolved_lat)
+        lon_val = float(resolved_lon)
+        rad_val = int(resolved_rad)
+        grace_val = int(resolved_grace)
     except (TypeError, ValueError):
         raise AppError("INVALID_BOUNDARY", "Campus map settings must be valid numbers.", 400)
 
@@ -84,11 +117,18 @@ def update_campus_boundary(
             400,
         )
 
-    clean_name = strip_tags(str(campus_name or "Main Campus")).strip()[:150] or "Main Campus"
-    boundary = (
-        CampusBoundary.objects.filter(is_active=True).order_by("id").first()
-        or CampusBoundary.objects.order_by("id").first()
+    raw_name = campus_name if (campus_name is not None and str(campus_name).strip()) else (
+        existing_active.campus_name if existing_active else "Main Campus"
     )
+    clean_name = strip_tags(str(raw_name)).strip()[:150] or "Main Campus"
+    boundary = existing_active
+    named_qs = CampusBoundary.objects.filter(campus_name__iexact=clean_name)
+    if boundary is not None:
+        named_qs = named_qs.exclude(pk=boundary.pk)
+    existing_named = named_qs.order_by("id").first()
+    if existing_named is not None:
+        boundary = existing_named
+
     boundary_existed = boundary is not None
     if boundary:
         boundary.campus_name = clean_name
@@ -100,7 +140,7 @@ def update_campus_boundary(
             boundary.duty_start_time = duty_start_time
         if duty_end_time is not None:
             boundary.duty_end_time = duty_end_time
-        boundary.enforce_geofence_checkin = bool(enforce_geofence_checkin)
+        boundary.enforce_geofence_checkin = resolved_enforce
         boundary.is_active = True
         boundary.save()
     else:
@@ -112,14 +152,17 @@ def update_campus_boundary(
             loafing_grace_minutes=grace_val,
             duty_start_time=duty_start_time or dt_time(7, 30),
             duty_end_time=duty_end_time or dt_time(17, 0),
-            enforce_geofence_checkin=bool(enforce_geofence_checkin),
+            enforce_geofence_checkin=resolved_enforce,
             is_active=True,
         )
 
+    CampusBoundary.objects.filter(is_active=True).exclude(pk=boundary.pk).update(is_active=False)
+
     school = SchoolSettings.objects.only("id", "campus_boundary_id").first()
     if school and school.campus_boundary_id != boundary.id:
-        school.campus_boundary = boundary
-        school.save(update_fields=["campus_boundary", "updated_at"])
+        if not SchoolSettings.objects.filter(campus_boundary=boundary).exclude(pk=school.pk).exists():
+            school.campus_boundary = boundary
+            school.save(update_fields=["campus_boundary", "updated_at"])
 
     cache.delete_many([ACTIVE_BOUNDARY_CACHE_KEY, "school:metadata:raw", "reports:system_status"])
     bump_cache_version("campus", "school", "dtr")

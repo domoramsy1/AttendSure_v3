@@ -590,7 +590,7 @@ def sync_offline_qr_scans(*, user, raw_scans: list[dict]) -> dict:
         pid = None
         if raw_pid not in (None, ""):
             raw_pid_str = str(raw_pid).strip()
-            if not raw_pid_str.isdigit():
+            if not (raw_pid_str.isascii() and raw_pid_str.isdigit()):
                 _reject_item(
                     idx,
                     "Invalid class period ID.",
@@ -1262,6 +1262,7 @@ def update_exit_pass_lifecycle(*, user, exit_pass: ExitPass, action_name: str) -
         exit_pass.approved_by = user
         exit_pass.approved_at = timezone.now()
         exit_pass.save(update_fields=["is_approved", "approved_by", "approved_at"])
+        bump_cache_version("campus")
         _invalidate_live_attendance_caches(user_id=user.id)
         return exit_pass
 
@@ -1276,6 +1277,7 @@ def update_exit_pass_lifecycle(*, user, exit_pass: ExitPass, action_name: str) -
             )
         exit_pass.returned_at = timezone.now()
         exit_pass.save(update_fields=["returned_at"])
+        bump_cache_version("campus")
         _invalidate_live_attendance_caches(user_id=user.id)
         return exit_pass
 
@@ -1290,6 +1292,7 @@ def update_exit_pass_lifecycle(*, user, exit_pass: ExitPass, action_name: str) -
             raise AppError("FORBIDDEN", "Only school leaders or the issuer can cancel an exit pass.", 403)
         exit_pass.is_cancelled = True
         exit_pass.save(update_fields=["is_cancelled"])
+        bump_cache_version("campus")
         _invalidate_live_attendance_caches(user_id=user.id)
         return exit_pass
 

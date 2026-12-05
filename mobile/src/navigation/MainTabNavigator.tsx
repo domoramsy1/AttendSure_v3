@@ -350,7 +350,7 @@ export const MainTabNavigator: React.FC = () => {
 
     const tickEvaluate = async () => {
       if (!active || activeAlarmRef.current || !alarmsEnabledRef.current) return;
-      const due = await evaluateDueMobileAlarm(alarmSnapshotRef.current, new Date());
+      const due = await evaluateDueMobileAlarm(alarmSnapshotRef.current);
       if (due && active && !activeAlarmRef.current) {
         triggerMobileAlarm(due);
       }

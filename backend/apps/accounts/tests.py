@@ -1503,3 +1503,16 @@ class MediaFileCleanupTests(APITestCase):
                 finally:
                     if outside_file.exists():
                         os.unlink(outside_file)
+
+    def test_health_db_and_api_responses_expose_server_time_headers(self):
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        res = client.get("/api/v1/health/db/")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("X-Server-Time-Ms", res)
+        header_ms = int(res["X-Server-Time-Ms"])
+        body_ms = int(res.data["server_time_ms"])
+        self.assertEqual(res.data["timezone"], "Asia/Manila")
+        self.assertTrue(str(res.data["server_time_iso"]).endswith("+08:00"))
+        self.assertLess(abs(header_ms - body_ms), 5000)

@@ -34,6 +34,7 @@ interface TeacherCheckInModeProps {
   hasAsymmetricKey: boolean;
   phoneModelLabel: string;
   onVerifyAndSubmit: () => void;
+  onCancelCheckIn?: () => void;
 }
 
 export const TeacherCheckInMode: React.FC<TeacherCheckInModeProps> = ({
@@ -52,6 +53,7 @@ export const TeacherCheckInMode: React.FC<TeacherCheckInModeProps> = ({
   hasAsymmetricKey,
   phoneModelLabel,
   onVerifyAndSubmit,
+  onCancelCheckIn,
 }) => {
   const { palette, fonts } = useThemeMode();
   const styles = useMemo(() => createStyles(palette, fonts), [palette, fonts]);
@@ -334,6 +336,16 @@ export const TeacherCheckInMode: React.FC<TeacherCheckInModeProps> = ({
             </>
           )}
         </TouchableOpacity>
+
+        {submittingCheckIn && onCancelCheckIn ? (
+          <TouchableOpacity
+            style={styles.cancelBtn}
+            onPress={onCancelCheckIn}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.cancelBtnText}>Cancel Verification</Text>
+          </TouchableOpacity>
+        ) : null}
       </View>
     </ScrollView>
   );
@@ -493,6 +505,21 @@ const createStyles = (palette: ThemePalette, fonts: ReturnType<typeof useThemeMo
     captureBtnText: {
       color: palette.onPrimary,
       fontSize: fonts.md,
+      fontWeight: fonts.weight.extrabold,
+    },
+    cancelBtn: {
+      width: '100%',
+      height: 40,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: palette.borderStrong,
+      backgroundColor: palette.surfaceSubtle,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    cancelBtnText: {
+      color: palette.textSecondary,
+      fontSize: fonts.xs,
       fontWeight: fonts.weight.extrabold,
     },
   });

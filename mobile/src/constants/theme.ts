@@ -195,7 +195,7 @@ export const getFriendlyErrorMessage = (
     return 'The request took too long. Please check your connection and try again.';
   }
   if (e?.message?.toLowerCase().includes('network error')) {
-    return 'Cannot reach the school server. Check your Wi-Fi connection and try again.';
+    return 'Cannot reach the school server. Check your internet connection and try again.';
   }
 
   if (err instanceof Error && err.message && !isUnsafeRaw(err.message) && !err.message.includes('Request failed with status')) {

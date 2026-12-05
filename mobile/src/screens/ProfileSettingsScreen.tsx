@@ -86,6 +86,8 @@ export const ProfileSettingsScreen: React.FC = () => {
   const isMountedRef = useRef<boolean>(true);
   const abortRef = useRef<AbortController | null>(null);
 
+  const profileCacheKey = `${PROFILE_CACHE_KEY}_${user?.id ?? 'anon'}`;
+
   const fetchProfile = useCallback(async (fromCacheFirst = false) => {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -94,7 +96,7 @@ export const ProfileSettingsScreen: React.FC = () => {
     if (fromCacheFirst) {
       try {
         const [cached, base] = await Promise.all([
-          AsyncStorage.getItem(PROFILE_CACHE_KEY),
+          AsyncStorage.getItem(profileCacheKey),
           getServerBaseUrl(),
         ]);
         if (isMountedRef.current && !controller.signal.aborted) {
@@ -113,7 +115,7 @@ export const ProfileSettingsScreen: React.FC = () => {
       if (res.data) {
         setProfile(res.data);
         setErrorBanner(null);
-        AsyncStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(res.data)).catch(() => {});
+        AsyncStorage.setItem(profileCacheKey, JSON.stringify(res.data)).catch(() => {});
       }
     } catch (err: unknown) {
       if (!isMountedRef.current || isCanceledError(err)) return;
@@ -124,7 +126,7 @@ export const ProfileSettingsScreen: React.FC = () => {
         setRefreshing(false);
       }
     }
-  }, []);
+  }, [profileCacheKey]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -160,7 +162,7 @@ export const ProfileSettingsScreen: React.FC = () => {
     sessionUser?.name ||
     `${sessionUser?.first_name || ''} ${sessionUser?.last_name || ''}`.trim();
   const displayName = cleanText(
-    sessionFullName || profile?.full_name || sessionUser?.username || 'Teacher',
+    profile?.full_name || sessionFullName || sessionUser?.username || 'Teacher',
     120
   );
   const displayId = cleanText(
@@ -179,7 +181,7 @@ export const ProfileSettingsScreen: React.FC = () => {
   );
 
   const safePhoto = resolveMediaUrl(
-    user?.photo_url ?? user?.photo ?? profile?.photo_url ?? profile?.photo,
+    profile?.photo_url ?? profile?.photo ?? user?.photo_url ?? user?.photo,
     serverBase
   );
 

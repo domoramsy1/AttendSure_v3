@@ -4,7 +4,9 @@
 # D:\AttendSure_V3\backend\common\exceptions.py
 
 import logging
-from django.db import InterfaceError, OperationalError, close_old_connections
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, InterfaceError, OperationalError, close_old_connections
+from django.db.models.deletion import ProtectedError, RestrictedError
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import exception_handler
@@ -60,6 +62,65 @@ def custom_exception_handler(exc, context):
             "details": raw_details,
         }
         return response
+
+    if isinstance(exc, DjangoValidationError):
+        if hasattr(exc, "message_dict") and exc.message_dict:
+            readable = _extract_first_error_message(exc.message_dict)
+            raw_details = exc.message_dict
+        elif hasattr(exc, "messages") and exc.messages:
+            readable = " ".join(str(m) for m in exc.messages)
+            raw_details = list(exc.messages)
+        else:
+            readable = "Please check your input and try again."
+            raw_details = [readable]
+        return Response(
+            {
+                "ok": False,
+                "error_code": "VALIDATION_ERROR",
+                "message": readable,
+                "detail": readable,
+                "error": readable,
+                "details": raw_details,
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if isinstance(exc, (ProtectedError, RestrictedError)):
+        msg = "This record cannot be deleted because other school records still depend on it."
+        return Response(
+            {
+                "ok": False,
+                "error_code": "RECORD_IN_USE",
+                "message": msg,
+                "detail": msg,
+                "error": msg,
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    if isinstance(exc, IntegrityError):
+        view_name = context.get("view").__class__.__name__ if context.get("view") else "UnknownView"
+        logger.warning("Database integrity conflict in %s: %s", view_name, exc)
+        raw_text = str(exc).lower()
+        if "unique" in raw_text or "duplicate" in raw_text:
+            msg = "A matching record already exists. Please use a unique value and try again."
+            code = "DUPLICATE_RECORD"
+        elif "foreign key" in raw_text:
+            msg = "A selected linked record was not found or is still in use."
+            code = "INVALID_REFERENCE"
+        else:
+            msg = "This change could not be saved because of a database rule conflict. Please check your entries."
+            code = "DATA_CONFLICT"
+        return Response(
+            {
+                "ok": False,
+                "error_code": code,
+                "message": msg,
+                "detail": msg,
+                "error": msg,
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
 
     if isinstance(exc, (OperationalError, InterfaceError)):
         view_name = context.get("view").__class__.__name__ if context.get("view") else "UnknownView"

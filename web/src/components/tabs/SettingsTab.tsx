@@ -15,7 +15,7 @@ import { useAlert } from '../../context/AlertContext';
 import { useTheme } from '../../context/ThemeContext';
 import { exportToCsv } from '../common/Pagination';
 import { canManageSchoolSetup, canViewAuditLogs, getCurrentUserFromStorage } from '../../utils/permissions';
-import { formatTime12h } from '../../utils/timeFormat';
+import { formatTime12h, getManilaDateString, getServerNow } from '../../utils/timeFormat';
 import { Building2, History, Layers, Loader2, Wrench } from 'lucide-react';
 import { MaintenancePanel } from './settings/MaintenancePanel';
 import {
@@ -192,7 +192,7 @@ export const SettingsTab: React.FC = () => {
         ) || 0,
       openLoafingIncidents: Number(sysData?.open_loafing_incidents) || 0,
       activeExitPasses: Number(sysData?.active_exit_passes) || 0,
-      lastChecked: formatTime12h(new Date(), { includeSeconds: true }),
+      lastChecked: formatTime12h(getServerNow(), { includeSeconds: true }),
     });
   }, []);
 
@@ -335,7 +335,7 @@ export const SettingsTab: React.FC = () => {
     }
 
     exportToCsv(
-      `AttendSure_User_Activities_${new Date().toISOString().split('T')[0]}.csv`,
+      `AttendSure_User_Activities_${getManilaDateString()}.csv`,
       ['Timestamp', 'User Account', 'Action', 'Module', 'Event Details', 'Client IP', 'Status'],
       activityLogs.map((r) => [
         formatAuditTimestamp(r).fullText,
@@ -351,6 +351,7 @@ export const SettingsTab: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setSaving(true);
     setSaveSuccess(false);
 
@@ -408,8 +409,8 @@ export const SettingsTab: React.FC = () => {
     try {
       const res = await apiClient.put(API_ROUTES.school.settings, payload, { timeout: 15000 });
       updateSchoolInstantly(res.data || payload);
-      if (isSafeImageUrl(res.data?.principal_photo_url)) {
-        setFormData((prev) => ({ ...prev, principal_photo_url: res.data.principal_photo_url }));
+      if (res.data && typeof res.data === 'object') {
+        applySchoolPayload(res.data);
       }
       setFreshLogos({ school_logo: false, left_logo: false, right_logo: false });
       setSaveSuccess(true);

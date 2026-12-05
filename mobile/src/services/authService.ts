@@ -6,6 +6,7 @@
  * File: mobile/src/services/authService.ts
  */
 
+import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   apiClient,
@@ -15,6 +16,8 @@ import {
 } from '../api/client';
 import { ENDPOINTS } from '../api/endpoints';
 import { cleanText, getFriendlyErrorMessage } from '../constants/theme';
+import { getOrCreateDeviceUuid } from './deviceService';
+import { getRealDeviceModel } from './telemetryService';
 
 export interface UserAccount {
   id: number;
@@ -82,13 +85,39 @@ export const loginApi = async (
   }
 
   try {
+    const isNativeMobile = Platform.OS === 'android' || Platform.OS === 'ios';
+    let devicePayload: Record<string, string> = {};
+    if (isNativeMobile) {
+      const hardwareDeviceId = (await getOrCreateDeviceUuid()).trim();
+      if (!hardwareDeviceId) {
+        throw new Error('Could not read your phone ID. Please restart AttendSure and try again.');
+      }
+      const deviceModel = getRealDeviceModel();
+      devicePayload = {
+        device_id: hardwareDeviceId,
+        client_platform: Platform.OS,
+        ...(deviceModel ? { device_model: deviceModel } : {}),
+      };
+    }
+
     const response = await apiClient.post<AuthResponse>(
       ENDPOINTS.LOGIN,
       {
         username: safeUsername,
         password: safePassword,
+        ...devicePayload,
       },
-      { signal }
+      {
+        signal,
+        ...(devicePayload.device_id
+          ? {
+              headers: {
+                'X-Device-ID': devicePayload.device_id,
+                'X-Client-Platform': Platform.OS,
+              },
+            }
+          : {}),
+      }
     );
     return response.data;
   } catch (err: unknown) {

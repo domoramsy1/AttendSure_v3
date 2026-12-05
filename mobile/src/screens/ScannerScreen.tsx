@@ -46,10 +46,18 @@ import {
 } from '../services/soundService';
 import { format12HourTime, getRealDeviceModel } from '../services/telemetryService';
 import {
+  cancelPhoneLockPrompt,
   checkPhoneLockCapability,
   verifyTeacherBiometricProof,
   type PhoneLockCapability,
 } from '../services/biometricService';
+import {
+  getManilaParts,
+  getServerNow,
+  getServerNowMs,
+  syncServerClockFromMs,
+  toServerSyncedTimestampMs,
+} from '../utils/formatters';
 import { periodRunsOnJsDay } from '../services/scheduleAlarmService';
 import StudentQrScannerMode, {
   type ClassOption,
@@ -98,16 +106,19 @@ const acquireCampusLocationWithFallback = async (): Promise<Location.LocationObj
   try {
     return await withLocationTimeout(
       Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
-      8000
+      5000
     );
   } catch {
     try {
       return await withLocationTimeout(
         Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
-        6000
+        4000
       );
     } catch {
-      const lastKnown = await Location.getLastKnownPositionAsync({ maxAge: 60000 });
+      const lastKnown = await withLocationTimeout(
+        Location.getLastKnownPositionAsync({ maxAge: 60000 }),
+        3000
+      ).catch(() => null);
       if (lastKnown) return lastKnown;
       throw new Error(
         'Could not get a fresh GPS reading indoors. Step near a window or outdoors and try again.'
@@ -121,7 +132,9 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
   const { user, refreshUser } = useAuth();
   const { palette, fonts } = useThemeMode();
   const { isOnline, isSyncing: syncingQr, pendingQrCount: queuedQrCount, syncNow } = useOfflineSync();
-  const { setLocalOnDuty } = useTeacherDutyLocation();
+  const { liveCoords, setLocalOnDuty } = useTeacherDutyLocation();
+  const liveCoordsRef = useRef(liveCoords);
+  liveCoordsRef.current = liveCoords;
   const styles = useMemo(() => createStyles(palette, fonts), [palette, fonts]);
   const [permission, requestPermission] = useCameraPermissions();
 
@@ -169,7 +182,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
         day_of_week?: string;
       }>
     ) => {
-      const todayJsDay = new Date().getDay();
+      const todayJsDay = getManilaParts(getServerNow()).dayOfWeek;
       const mapped: ClassOption[] = rawList.map((item) => ({
         schedule_id: Number(item.schedule_id),
         section_name: String(item.section_name || 'Section'),
@@ -239,6 +252,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
       isMountedRef.current = false;
       appStateSub.remove();
       abortRef.current?.abort();
+      void cancelPhoneLockPrompt();
     };
   }, [loadAssignedClasses, allowStudentQr, refreshPhoneLockCapability]);
 
@@ -288,7 +302,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
         ok: false,
         studentName: 'Select a Class Period First',
         statusLabel: '',
-        timestamp: format12HourTime(new Date()),
+        timestamp: format12HourTime(getServerNow()),
         photoUrl: null,
         errorDetail: 'Tap your active class pill above before scanning.',
       });
@@ -302,7 +316,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
 
     const scanUuid = makeUuid();
     const saveOfflineScanLocally = async () => {
-      const offlineTime = format12HourTime(new Date());
+      const offlineTime = format12HourTime(getServerNow());
       const localCheck = await verifyMobileQrLocallyOffline(rawQr, selectedPeriodId);
       if (!isMountedRef.current) return;
 
@@ -332,7 +346,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
         student_name: matched?.full_name,
         section_name: localCheck.matchedSectionName,
         scan_type: 'CLASS_QR',
-        scanned_at: new Date().toISOString(),
+        scanned_at: getServerNow().toISOString(),
       });
       if (!isMountedRef.current) return;
 
@@ -372,7 +386,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
 
       const d = res.data || {};
       const resolvedPhoto = resolveMediaUrl(d.photo_url, serverBase);
-      const scanTimestamp = String(d.scanned_at || '').trim() || format12HourTime(new Date());
+      const scanTimestamp = String(d.scanned_at || '').trim() || format12HourTime(getServerNow());
       const duplicate = Boolean(d.is_duplicate);
 
       setScanPhotoFailed(false);
@@ -400,7 +414,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
     } catch (err: unknown) {
       if (!isMountedRef.current) return;
       const httpStatus = (err as { response?: { status?: number } })?.response?.status;
-      const offlineTime = format12HourTime(new Date());
+      const offlineTime = format12HourTime(getServerNow());
 
       // Save locally if offline OR if server is momentarily busy (429 / 5xx) so zero scans are ever lost
       if (!httpStatus || httpStatus === 429 || httpStatus >= 500) {
@@ -427,6 +441,18 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
     }
   };
 
+  const handleCancelTeacherCheckIn = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    void cancelPhoneLockPrompt();
+    if (isMountedRef.current) {
+      setSubmittingCheckIn(false);
+      setCheckInStep('IDLE');
+      setStatusIsError(false);
+      setStatusMessage('Verification cancelled. Tap the button whenever you are ready to try again.');
+    }
+  }, []);
+
   // Mode 2: On-Device Lock + Ed25519 Asymmetric Signature + Challenge Nonce + Anti-Fake Campus GPS
   const handleTeacherBiometricCheckIn = async () => {
     if (submittingCheckIn) return;
@@ -445,13 +471,18 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
     );
 
     try {
-      // Request a short-lived single-use server challenge nonce for replay protection
+      // Request a short-lived single-use server challenge nonce and sync school server clock
       let serverChallengeNonce: string | undefined;
+      let challengeServerTimeMs: number | undefined;
       try {
-        const challengeRes = await apiClient.get<{ nonce?: string }>(
+        const challengeRes = await apiClient.get<{ nonce?: string; server_time_ms?: number }>(
           ENDPOINTS.CAMPUS_CHECK_IN_CHALLENGE,
           { signal: controller.signal, timeout: 4000 }
         );
+        if (challengeRes.data?.server_time_ms) {
+          syncServerClockFromMs(challengeRes.data.server_time_ms);
+          challengeServerTimeMs = Number(challengeRes.data.server_time_ms);
+        }
         if (challengeRes.data?.nonce) {
           serverChallengeNonce = String(challengeRes.data.nonce).trim();
         }
@@ -465,7 +496,8 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
       const bioProof = await verifyTeacherBiometricProof(
         userId,
         checkInAction,
-        serverChallengeNonce
+        serverChallengeNonce,
+        challengeServerTimeMs ?? getServerNowMs()
       );
       if (!isMountedRef.current || controller.signal.aborted) return;
 
@@ -484,10 +516,21 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
       setCheckInStep('GPS');
       setStatusMessage('Step 2 of 3: Checking live campus GPS signal...');
 
-      const { status } = await Location.requestForegroundPermissionsAsync();
+      // Check existing foreground permission first to avoid re-opening an OS permission dialog
+      // right as the Android lock screen activity finishes.
+      let permStatus = (
+        await withLocationTimeout(Location.getForegroundPermissionsAsync(), 4000).catch(() => null)
+      )?.status;
+      if (permStatus !== 'granted') {
+        permStatus = (
+          await withLocationTimeout(Location.requestForegroundPermissionsAsync(), 10000).catch(
+            () => null
+          )
+        )?.status;
+      }
       if (!isMountedRef.current || controller.signal.aborted) return;
 
-      if (status !== 'granted') {
+      if (permStatus !== 'granted') {
         const msg = 'Location permission is required to verify you are inside campus.';
         setCheckInStep('IDLE');
         setStatusIsError(true);
@@ -497,10 +540,45 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
         return;
       }
 
-      const loc = await acquireCampusLocationWithFallback();
-      if (!isMountedRef.current || controller.signal.aborted) return;
+      // Reuse a fresh reading from the shared GPS watcher when available to avoid indoor stalls
+      const sharedFix = liveCoordsRef.current;
+      const sharedFixAgeMs =
+        sharedFix && sharedFix.timestampMs ? Math.abs(Date.now() - sharedFix.timestampMs) : Infinity;
 
-      if (loc.mocked === true) {
+      let resolvedLat: number;
+      let resolvedLon: number;
+      let resolvedAcc: number;
+      let resolvedSpeed: number | null;
+      let resolvedMocked: boolean;
+      let resolvedRawTimestampMs: number;
+
+      if (
+        sharedFix &&
+        !sharedFix.mocked &&
+        sharedFixAgeMs <= 45_000 &&
+        (sharedFix.accuracy ?? 0) <= 150
+      ) {
+        resolvedLat = sharedFix.latitude;
+        resolvedLon = sharedFix.longitude;
+        resolvedAcc = sharedFix.accuracy ?? 15;
+        resolvedSpeed = sharedFix.speed;
+        resolvedMocked = false;
+        resolvedRawTimestampMs = sharedFix.timestampMs;
+      } else {
+        const loc = await acquireCampusLocationWithFallback();
+        if (!isMountedRef.current || controller.signal.aborted) return;
+        resolvedLat = loc.coords.latitude;
+        resolvedLon = loc.coords.longitude;
+        resolvedAcc = loc.coords.accuracy ?? 15;
+        resolvedSpeed =
+          loc.coords.speed !== null && loc.coords.speed !== undefined && loc.coords.speed >= 0
+            ? loc.coords.speed
+            : null;
+        resolvedMocked = loc.mocked === true;
+        resolvedRawTimestampMs = Math.round(loc.timestamp || Date.now());
+      }
+
+      if (resolvedMocked) {
         const msg =
           'A mock location setting is turned on. Please turn it off in phone Settings, then try again.';
         setCheckInStep('IDLE');
@@ -511,7 +589,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
         return;
       }
 
-      const fixAgeSec = Math.abs(Date.now() - (loc.timestamp || Date.now())) / 1000;
+      const fixAgeSec = Math.abs(Date.now() - resolvedRawTimestampMs) / 1000;
       if (fixAgeSec > 90) {
         const msg =
           'Your GPS signal needs a quick refresh. Step near a window or outdoors and tap again.';
@@ -523,7 +601,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
         return;
       }
 
-      if ((loc.coords.accuracy ?? 0) > 250) {
+      if (resolvedAcc > 250) {
         const msg =
           'Your GPS signal is weak right now. Step near a window or outdoors and try again.';
         setCheckInStep('IDLE');
@@ -545,14 +623,11 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
         ENDPOINTS.CAMPUS_CHECK_IN,
         {
           action: checkInAction,
-          latitude: Number(loc.coords.latitude.toFixed(6)),
-          longitude: Number(loc.coords.longitude.toFixed(6)),
-          accuracy_meters: Number((loc.coords.accuracy ?? 15).toFixed(1)),
-          speed_mps:
-            loc.coords.speed !== null && loc.coords.speed !== undefined && loc.coords.speed >= 0
-              ? Number(loc.coords.speed.toFixed(2))
-              : null,
-          gps_timestamp_ms: Math.round(loc.timestamp || Date.now()),
+          latitude: Number(resolvedLat.toFixed(6)),
+          longitude: Number(resolvedLon.toFixed(6)),
+          accuracy_meters: Number(resolvedAcc.toFixed(1)),
+          speed_mps: resolvedSpeed !== null ? Number(resolvedSpeed.toFixed(2)) : null,
+          gps_timestamp_ms: toServerSyncedTimestampMs(resolvedRawTimestampMs),
           device_id: deviceId,
           device_model: deviceModel,
           biometric_verified_on_device: true,
@@ -563,10 +638,10 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
           ...(bioProof.nonce ? { biometric_nonce: bioProof.nonce } : {}),
           biometric_proof: bioProof.proofHash || bioProof.signatureHex.slice(0, 64),
           biometric_method: bioProof.biometricMethod || 'BIOMETRIC',
-          biometric_timestamp_ms: bioProof.timestampMs || Date.now(),
+          biometric_timestamp_ms: bioProof.timestampMs || Math.round(getServerNowMs()),
           is_mock_location: false,
         },
-        { signal: controller.signal }
+        { signal: controller.signal, timeout: 12000 }
       );
 
       if (!isMountedRef.current || controller.signal.aborted) return;
@@ -575,7 +650,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
       void playScanSuccessSound();
       void refreshUser();
 
-      const recordedAt = String(res.data?.recorded_at || '').trim() || format12HourTime(new Date());
+      const recordedAt = String(res.data?.recorded_at || '').trim() || format12HourTime(getServerNow());
       setLastCheckInTime(recordedAt);
       setCheckInStep('DONE');
       setStatusIsError(false);
@@ -625,7 +700,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
         : checkInStep === 'SAVING'
           ? 'Verifying Signed Attendance...'
           : checkInStep === 'DONE'
-            ? `Saved at ${lastCheckInTime || format12HourTime(new Date())}`
+            ? `Saved at ${lastCheckInTime || format12HourTime(getServerNow())}`
             : lockCapability && !lockCapability.ready
               ? 'Screen Lock Not Set'
               : hasBiometricSensor
@@ -750,6 +825,7 @@ export const ScannerScreen: React.FC<ScannerScreenProps> = ({ onBack }) => {
           hasAsymmetricKey={Boolean(user?.has_asymmetric_key)}
           phoneModelLabel={phoneModelLabel}
           onVerifyAndSubmit={() => void handleTeacherBiometricCheckIn()}
+          onCancelCheckIn={handleCancelTeacherCheckIn}
         />
       )}
     </View>

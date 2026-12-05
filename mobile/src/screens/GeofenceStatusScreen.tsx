@@ -214,10 +214,13 @@ export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNa
   };
 
   const handleSaveBoundary = async () => {
+    if (savingBoundary) return;
     const latNum = Number(boundaryForm.latitude);
     const lngNum = Number(boundaryForm.longitude);
     const radNum = Number(boundaryForm.radius_meters);
-    const graceNum = Math.max(0, Math.min(120, Number(boundaryForm.loafing_grace_minutes) || 10));
+    const rawGrace = boundaryForm.loafing_grace_minutes.trim();
+    const parsedGrace = rawGrace === '' ? 10 : Number(rawGrace);
+    const graceNum = Number.isFinite(parsedGrace) ? Math.max(0, Math.min(180, parsedGrace)) : 10;
 
     if (
       !Number.isFinite(latNum) ||
@@ -302,6 +305,7 @@ export const GeofenceStatusScreen: React.FC<GeofenceStatusScreenProps> = ({ onNa
     incidentId: number,
     nextStatus: 'EXCUSED' | 'CONFIRMED_LOAFING'
   ) => {
+    if (resolvingId !== null) return;
     setResolvingId(incidentId);
     try {
       const customNote = (reviewRemarksByAlert[incidentId] || '').trim();

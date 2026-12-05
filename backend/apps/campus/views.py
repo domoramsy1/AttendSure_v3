@@ -70,7 +70,11 @@ class TeacherGpsPingView(APIView):
         result = record_teacher_gps_ping(
             user=request.user,
             validated_data=serializer.validated_data,
-            header_device_id=request.headers.get("X-Device-UUID", ""),
+            header_device_id=(
+                request.headers.get("X-Device-UUID")
+                or request.headers.get("X-Device-ID")
+                or ""
+            ),
             is_checkin=False,
             request=request,
         )
@@ -111,7 +115,11 @@ class TeacherCheckInView(APIView):
         result = record_teacher_gps_ping(
             user=request.user,
             validated_data=serializer.validated_data,
-            header_device_id=request.headers.get("X-Device-UUID", ""),
+            header_device_id=(
+                request.headers.get("X-Device-UUID")
+                or request.headers.get("X-Device-ID")
+                or ""
+            ),
             is_checkin=not is_checkout,
             is_checkout=is_checkout,
             request=request,
@@ -134,6 +142,8 @@ class LoafingIncidentViewSet(viewsets.ReadOnlyModelViewSet):
             incident_type=str(self.request.query_params.get("incident_type") or ""),
             status_filter=str(self.request.query_params.get("status") or ""),
             date_str=str(self.request.query_params.get("date") or ""),
+            date_from=str(self.request.query_params.get("date_from") or ""),
+            date_to=str(self.request.query_params.get("date_to") or ""),
         )
 
     def list(self, request, *args, **kwargs):
@@ -185,8 +195,8 @@ class LoafingIncidentViewSet(viewsets.ReadOnlyModelViewSet):
         permission_classes=[permissions.IsAuthenticated, IsTeacherOrLeader],
     )
     def run_audit(self, request):
-        sec_id = request.data.get("section_id")
-        parsed_sec = int(sec_id) if (sec_id and str(sec_id).isdigit()) else None
+        sec_id = str(request.data.get("section_id") or "").strip()
+        parsed_sec = int(sec_id) if (sec_id and sec_id.isascii() and sec_id.isdigit()) else None
         summary = detect_daily_student_loafing(section_id=parsed_sec, user=request.user)
         created_signal_lost = 0
         if is_school_leader(request.user) and parsed_sec is None:

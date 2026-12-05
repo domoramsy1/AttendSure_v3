@@ -683,7 +683,7 @@ const AppContent: React.FC = () => {
 
     const checkAlarmTick = () => {
       if (!active || activeAlarmRef.current || !getWebAlarmsEnabled()) return;
-      const due = evaluateDueWebAlarm(alarmSnapshotRef.current, new Date());
+      const due = evaluateDueWebAlarm(alarmSnapshotRef.current);
       if (due) {
         triggerWebAlarm(due);
       }

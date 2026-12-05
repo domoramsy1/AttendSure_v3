@@ -11,7 +11,7 @@ import apiClient, { peekApiCache, subscribeApiCache } from '../../api/client';
 import { API_ROUTES } from '../../api/routes';
 import { useTheme } from '../../context/ThemeContext';
 import { canViewTab, getCurrentUserFromStorage } from '../../utils/permissions';
-import { formatTime12h } from '../../utils/timeFormat';
+import { formatTime12h, getManilaParts, getServerNow } from '../../utils/timeFormat';
 import { StatsCard } from '../common/StatsCard';
 import {
   UserCheck,
@@ -134,10 +134,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [loading, setLoading] = useState<boolean>(() => warmPayload === undefined);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [lastSyncTime, setLastSyncTime] = useState<string>(() =>
-    warmPayload ? formatTime12h(new Date(), { includeSeconds: true }) : ''
+    warmPayload ? formatTime12h(getServerNow(), { includeSeconds: true }) : ''
   );
   const [fetchFailed, setFetchFailed] = useState<boolean>(false);
-  const [calendarDate, setCalendarDate] = useState<Date>(() => new Date());
+  const [calendarDate, setCalendarDate] = useState<Date>(() => {
+    const p = getManilaParts(getServerNow());
+    return new Date(p.year, p.month - 1, 1);
+  });
   const [data, setData] = useState<DashboardState>(() => normalizeDashboardPayload(warmPayload));
 
   const abortRef = useRef<AbortController | null>(null);
@@ -149,7 +152,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   useEffect(() => {
     return subscribeApiCache(API_ROUTES.reports.dashboard, undefined, (freshRaw) => {
       setData(normalizeDashboardPayload(freshRaw as Record<string, any>));
-      setLastSyncTime(formatTime12h(new Date(), { includeSeconds: true }));
+      setLastSyncTime(formatTime12h(getServerNow(), { includeSeconds: true }));
       setLoading(false);
     });
   }, []);
@@ -182,7 +185,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         if (res.data) {
           setFetchFailed(false);
           setData(normalizeDashboardPayload(res.data));
-          setLastSyncTime(formatTime12h(new Date(), { includeSeconds: true }));
+          setLastSyncTime(formatTime12h(getServerNow(), { includeSeconds: true }));
           onStatusChange?.(true);
         }
       } catch (err: unknown) {
@@ -230,12 +233,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const m = calendarDate.getMonth();
     const firstDay = new Date(y, m, 1).getDay();
     const totalDays = new Date(y, m + 1, 0).getDate();
-    const now = new Date();
+    const nowParts = getManilaParts(getServerNow());
     return [
       ...Array.from({ length: firstDay }, () => ({ day: null as number | null, isToday: false })),
       ...Array.from({ length: totalDays }, (_, i) => ({
         day: i + 1,
-        isToday: now.getFullYear() === y && now.getMonth() === m && now.getDate() === i + 1,
+        isToday: nowParts.year === y && nowParts.month === m + 1 && nowParts.day === i + 1,
       })),
     ];
   }, [calendarDate]);

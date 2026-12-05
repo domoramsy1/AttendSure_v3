@@ -12,6 +12,7 @@
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { AlarmToneKind } from './soundService';
+import { getManilaDateString, getManilaParts, getServerNow } from '../utils/formatters';
 
 export interface MobileAlarmEvent {
   id: string;
@@ -45,11 +46,8 @@ export interface MobileAlarmSnapshot {
 const ENABLED_STORAGE_KEY = 'attendsure_mobile_alarms_enabled';
 const DISMISSED_PREFIX = 'attendsure_mobile_dismissed_alarms_';
 
-export function getLocalDateStamp(now: Date = new Date()): string {
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+export function getLocalDateStamp(now: Date = getServerNow()): string {
+  return getManilaDateString(now);
 }
 
 export function parseTimeToMinutes(hhmm?: string): number | null {
@@ -147,12 +145,13 @@ export function fireOptionalLocalAlert(title: string, body: string): void {
 
 export async function evaluateDueMobileAlarm(
   snapshot: MobileAlarmSnapshot,
-  now: Date = new Date()
+  now: Date = getServerNow()
 ): Promise<MobileAlarmEvent | null> {
   const dateStamp = getLocalDateStamp(now);
   const dismissed = await getDismissedMobileAlarms(dateStamp);
-  const nowMins = now.getHours() * 60 + now.getMinutes();
-  const jsDay = now.getDay();
+  const manila = getManilaParts(now);
+  const nowMins = manila.hour * 60 + manila.minute;
+  const jsDay = manila.dayOfWeek;
   const isWeekday = jsDay >= 1 && jsDay <= 5;
 
   const startMins = parseTimeToMinutes(snapshot.dutyStartTime);
@@ -215,8 +214,8 @@ export async function evaluateDueMobileAlarm(
 }
 
 export function buildTestMobileAlarm(kind: AlarmToneKind): MobileAlarmEvent {
-  const now = new Date();
-  const label = formatMinutes12h(now.getHours() * 60 + now.getMinutes());
+  const manila = getManilaParts(getServerNow());
+  const label = formatMinutes12h(manila.hour * 60 + manila.minute);
   if (kind === 'TIME_IN') {
     return {
       id: `TEST_TIME_IN_${Date.now()}`,

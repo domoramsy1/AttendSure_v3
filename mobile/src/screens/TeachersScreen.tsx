@@ -233,6 +233,7 @@ export const TeachersScreen: React.FC = () => {
   const hasFieldConflict = employeeIdCheck.isTaken || emailCheck.isTaken || contactCheck.isTaken;
 
   const handleSave = async () => {
+    if (saving) return;
     if (isCheckingFields) {
       showNotice('Checking Details', 'Please wait a moment while we verify your entries.');
       return;
@@ -441,13 +442,15 @@ export const TeachersScreen: React.FC = () => {
                         >
                           <Ionicons name="create-outline" size={16} color={palette.primary} />
                         </TouchableOpacity>
-                        <TouchableOpacity
-                          style={[styles.iconBtn, { backgroundColor: palette.dangerLight }]}
-                          onPress={() => handleDelete(item)}
-                          accessibilityLabel="Delete Teacher"
-                        >
-                          <Ionicons name="trash-outline" size={16} color={palette.danger} />
-                        </TouchableOpacity>
+                        {Number(item.id) !== Number(user?.teacher_id) && (
+                          <TouchableOpacity
+                            style={[styles.iconBtn, { backgroundColor: palette.dangerLight }]}
+                            onPress={() => handleDelete(item)}
+                            accessibilityLabel="Delete Teacher"
+                          >
+                            <Ionicons name="trash-outline" size={16} color={palette.danger} />
+                          </TouchableOpacity>
+                        )}
                       </>
                     )}
                   </View>

@@ -18,7 +18,7 @@ import { Pagination, ALL_ROWS_SIZE, exportToCsv } from '../common/Pagination';
 import { Button } from '../ui/Button';
 import { PrintableExportModal, type SelectableOption } from '../modals/PrintableExportModal';
 import { useCopyFeedback } from '../../utils/clipboard';
-import { formatTime12h } from '../../utils/timeFormat';
+import { formatTime12h, getServerNow } from '../../utils/timeFormat';
 import { useFieldAvailability } from '../../hooks/useFieldAvailability';
 import {
   canManageTeachers as canManageTeachersPerm,
@@ -251,7 +251,7 @@ export const TeachersTab: React.FC = () => {
               writeCachedTeacherList(payload, payload.length);
             }
           }
-          setLastUpdated(formatTime12h(new Date()));
+          setLastUpdated(formatTime12h(getServerNow()));
         } else {
           const reason = listOutcome.reason as { name?: string; code?: string };
           if (
@@ -667,14 +667,17 @@ export const TeachersTab: React.FC = () => {
       onConfirm: async () => {
         try {
           await apiClient.delete(`${TEACHERS_ENDPOINT}${teacher.id}/`);
+          const nextPage = teacherList.length <= 1 && currentPage > 1 ? currentPage - 1 : currentPage;
           setTeacherList((prev) => prev.filter((t) => t.id !== teacher.id));
+          setSelectedTeacherIds((prev) => prev.filter((id) => id !== teacher.id));
           if (inspectingTeacher?.id === teacher.id) setInspectingTeacher(null);
+          if (nextPage !== currentPage) setCurrentPage(nextPage);
           showAlert({
             title: 'Teacher Removed',
             message: `Removed ${teacher.full_name || teacher.first_name} from the directory.`,
             type: 'info',
           });
-          void loadTeacherList(currentPage, pageSize, search, departmentFilter, true, true);
+          void loadTeacherList(nextPage, pageSize, search, departmentFilter, true, true);
         } catch (err: unknown) {
           showAlert({
             title: 'Could Not Remove',

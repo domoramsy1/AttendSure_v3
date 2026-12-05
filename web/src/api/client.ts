@@ -14,6 +14,7 @@ import axios, {
   type InternalAxiosRequestConfig,
 } from 'axios';
 import { API_ROUTES } from './routes';
+import { syncServerClockFromHeaders, syncServerClockFromMs } from '../utils/timeFormat';
 
 const FRESH_TTL_MS = 25_000;
 const STALE_TTL_MS = 120_000;
@@ -296,6 +297,14 @@ type RetriableConfig = InternalAxiosRequestConfig & {
 
 apiClient.interceptors.response.use(
   (response) => {
+    syncServerClockFromHeaders(response.headers as Record<string, unknown>);
+    if (
+      response.data &&
+      typeof response.data === 'object' &&
+      'server_time_ms' in response.data
+    ) {
+      syncServerClockFromMs((response.data as { server_time_ms?: unknown }).server_time_ms);
+    }
     const method = (response.config.method || 'get').toLowerCase();
     if (method !== 'get') {
       invalidateApiCache();
@@ -303,6 +312,9 @@ apiClient.interceptors.response.use(
     return response;
   },
   async (error: AxiosError) => {
+    if (error.response?.headers) {
+      syncServerClockFromHeaders(error.response.headers as Record<string, unknown>);
+    }
     const originalRequest = error.config as RetriableConfig | undefined;
     const reqUrl = originalRequest?.url || '';
     const isAuthRoute =

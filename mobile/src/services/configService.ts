@@ -3,6 +3,7 @@
 
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { syncServerClockFromHeaders } from '../utils/formatters';
 
 export const SERVER_URL_STORAGE_KEY = 'attendsure_server_base_url';
 const CUSTOM_SERVER_URL_KEY = 'attendsure_custom_server_url';
@@ -411,6 +412,7 @@ async function runServerDiscovery(): Promise<string> {
         headers: { Accept: 'application/json' },
         signal: controller.signal,
       });
+      syncServerClockFromHeaders(res.headers);
       if (res.status >= 200 && res.status < 400) return targetUrl;
       throw new Error(`Status ${res.status}`);
     } finally {
@@ -554,6 +556,7 @@ export async function testServerConnection(
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
+    syncServerClockFromHeaders(response.headers);
 
     const pingMs = Date.now() - startTime;
     if (response.status >= 200 && response.status < 400) {

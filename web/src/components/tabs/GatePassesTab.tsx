@@ -23,7 +23,13 @@ import {
   canIssueStudentExitPass,
   getCurrentUserFromStorage,
 } from '../../utils/permissions';
-import { formatDateTime12h } from '../../utils/timeFormat';
+import {
+  formatDateTime12h,
+  getServerNow,
+  getServerNowMs,
+  manilaDateTimeInputToIso,
+  toManilaDateTimeInputValue,
+} from '../../utils/timeFormat';
 import { CheckCircle2, ShieldCheck, Printer, QrCode, FileText, Plus, ExternalLink, Edit2, Trash2, XCircle } from 'lucide-react';
 
 interface ExitPassItem {
@@ -104,6 +110,7 @@ export const GatePassesTab: React.FC = () => {
   const [editingPass, setEditingPass] = useState<ExitPassItem | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [busyPassId, setBusyPassId] = useState<number | null>(null);
 
   const [students, setStudents] = useState<StudentOption[]>([]);
   const [loadingStudents, setLoadingStudents] = useState(false);
@@ -207,15 +214,12 @@ export const GatePassesTab: React.FC = () => {
     }
   };
 
-  const toInputDate = (d: Date) => {
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  };
+  const toInputDate = (d: Date) => toManilaDateTimeInputValue(d);
 
   const handleOpenCreateModal = (scope: 'STUDENT' | 'TEACHER') => {
     setEditingPass(null);
     setPassScope(scope);
-    const now = new Date();
+    const now = getServerNow();
     setFormData({
       student_id: '',
       pass_type: scope === 'STUDENT' ? 'Clinic / Medical Clearance' : 'Official Travel Order',
@@ -232,13 +236,13 @@ export const GatePassesTab: React.FC = () => {
   const handleOpenEditModal = (pass: ExitPassItem) => {
     setEditingPass(pass);
     setPassScope(pass.pass_scope || (pass.student_id ? 'STUDENT' : 'TEACHER'));
-    const toDt = pass.valid_until ? new Date(pass.valid_until) : new Date(Date.now() + 4 * 3600000);
+    const toDt = pass.valid_until ? new Date(pass.valid_until) : new Date(getServerNowMs() + 4 * 3600000);
     setFormData({
       student_id: pass.student_id ? String(pass.student_id) : '',
       pass_type: pass.pass_type || '',
       destination: pass.destination || '',
       reason: pass.reason || '',
-      valid_until: isNaN(toDt.getTime()) ? toInputDate(new Date(Date.now() + 4 * 3600000)) : toInputDate(toDt),
+      valid_until: isNaN(toDt.getTime()) ? toInputDate(new Date(getServerNowMs() + 4 * 3600000)) : toInputDate(toDt),
     });
     setAttachedFile(null);
     setClearExistingProof(false);
@@ -248,6 +252,7 @@ export const GatePassesTab: React.FC = () => {
 
   const handleSubmitPass = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (attachedFile && attachedFile.size > 2 * 1024 * 1024) {
       showAlert({ title: 'File Too Large', message: 'Attachment must be 2 MB or smaller.', type: 'warning' });
       return;
@@ -269,7 +274,7 @@ export const GatePassesTab: React.FC = () => {
       payload.append('pass_type', cleanPassType);
       payload.append('destination', cleanDest);
       payload.append('reason', cleanReason);
-      payload.append('valid_until', new Date(formData.valid_until).toISOString());
+      payload.append('valid_until', manilaDateTimeInputToIso(formData.valid_until));
       if (attachedFile) {
         payload.append('attachment', attachedFile);
       } else if (editingPass && clearExistingProof) {
@@ -320,19 +325,26 @@ export const GatePassesTab: React.FC = () => {
   };
 
   const handleMarkReturned = async (passId: number) => {
+    if (busyPassId !== null) return;
+    setBusyPassId(passId);
     try {
       await apiClient.post(`${API_ROUTES.attendance.exitPasses}${passId}/mark-returned/`);
+      if (selectedPass?.id === passId) setSelectedPass(null);
       showAlert({ title: 'Return Recorded', message: 'Welcome back — return to campus has been recorded.', type: 'success' });
       await fetchPasses(true);
     } catch (err: unknown) {
       showAlert({ title: 'Notice', message: extractApiError(err, 'Failed to mark pass as returned.'), type: 'warning' });
+    } finally {
+      setBusyPassId(null);
     }
   };
 
   const handleApprovePass = async (pass: ExitPassItem) => {
-    if (!isLeader) return;
+    if (!isLeader || busyPassId !== null) return;
+    setBusyPassId(pass.id);
     try {
       await apiClient.post(`${API_ROUTES.attendance.exitPasses}${pass.id}/approve/`);
+      if (selectedPass?.id === pass.id) setSelectedPass(null);
       showAlert({
         title: 'Locator Slip Approved',
         message: `Official Locator Slip #${pass.pass_number} approved.`,
@@ -341,6 +353,8 @@ export const GatePassesTab: React.FC = () => {
       await fetchPasses(true);
     } catch (err: unknown) {
       showAlert({ title: 'Approval Failed', message: extractApiError(err, 'Failed to approve locator slip.'), type: 'error' });
+    } finally {
+      setBusyPassId(null);
     }
   };
 
@@ -351,12 +365,16 @@ export const GatePassesTab: React.FC = () => {
       confirmLabel: 'Cancel Pass',
       isDestructive: true,
       onConfirm: async () => {
+        setBusyPassId(pass.id);
         try {
           await apiClient.post(`${API_ROUTES.attendance.exitPasses}${pass.id}/cancel/`);
+          if (selectedPass?.id === pass.id) setSelectedPass(null);
           showAlert({ title: 'Pass Cancelled', message: `Pass #${pass.pass_number} cancelled.`, type: 'info' });
           await fetchPasses(true);
         } catch (err: unknown) {
           showAlert({ title: 'Error', message: extractApiError(err, 'Failed to cancel pass.'), type: 'error' });
+        } finally {
+          setBusyPassId(null);
         }
       },
     });
@@ -369,12 +387,21 @@ export const GatePassesTab: React.FC = () => {
       confirmLabel: 'Delete',
       isDestructive: true,
       onConfirm: async () => {
+        setBusyPassId(pass.id);
         try {
           await apiClient.delete(`${API_ROUTES.attendance.exitPasses}${pass.id}/`);
           setPasses((prev) => prev.filter((item) => item.id !== pass.id));
+          if (selectedPass?.id === pass.id) setSelectedPass(null);
+          if (editingPass?.id === pass.id) {
+            setEditingPass(null);
+            setIsModalOpen(false);
+          }
           showAlert({ title: 'Pass Deleted', message: `Pass #${pass.pass_number} removed.`, type: 'success' });
+          await fetchPasses(true);
         } catch (err: unknown) {
           showAlert({ title: 'Delete Failed', message: extractApiError(err, 'Could not delete pass.'), type: 'error' });
+        } finally {
+          setBusyPassId(null);
         }
       },
     });
@@ -528,9 +555,10 @@ export const GatePassesTab: React.FC = () => {
                   {canApproveThis && (
                     <button
                       type="button"
+                      disabled={busyPassId === p.id}
                       onClick={() => void handleApprovePass(p)}
                       title="Approve Official Locator Slip"
-                      style={{ backgroundColor: tokens.primaryLight, border: `1px solid ${brand.primary}`, borderRadius: 6, padding: '6px 8px', cursor: 'pointer' }}
+                      style={{ backgroundColor: tokens.primaryLight, border: `1px solid ${brand.primary}`, borderRadius: 6, padding: '6px 8px', cursor: busyPassId === p.id ? 'not-allowed' : 'pointer', opacity: busyPassId === p.id ? 0.6 : 1 }}
                     >
                       <ShieldCheck size={14} color={brand.primary} />
                     </button>
@@ -541,9 +569,10 @@ export const GatePassesTab: React.FC = () => {
                       {(st === 'ACTIVE' || st === 'OVERDUE') && (
                         <button
                           type="button"
+                          disabled={busyPassId === p.id}
                           onClick={() => void handleMarkReturned(p.id)}
                           title="Mark Returned"
-                          style={{ backgroundColor: tokens.successLight, border: `1px solid ${brand.success}`, borderRadius: 6, padding: '6px 8px', cursor: 'pointer' }}
+                          style={{ backgroundColor: tokens.successLight, border: `1px solid ${brand.success}`, borderRadius: 6, padding: '6px 8px', cursor: busyPassId === p.id ? 'not-allowed' : 'pointer', opacity: busyPassId === p.id ? 0.6 : 1 }}
                         >
                           <CheckCircle2 size={14} color={brand.success} />
                         </button>
@@ -551,9 +580,10 @@ export const GatePassesTab: React.FC = () => {
                       {canCancelThis && (
                         <button
                           type="button"
+                          disabled={busyPassId === p.id}
                           onClick={() => handleCancelPass(p)}
                           title="Cancel Pass"
-                          style={{ backgroundColor: tokens.warningLight, border: `1px solid ${brand.warning}`, borderRadius: 6, padding: '6px 8px', cursor: 'pointer' }}
+                          style={{ backgroundColor: tokens.warningLight, border: `1px solid ${brand.warning}`, borderRadius: 6, padding: '6px 8px', cursor: busyPassId === p.id ? 'not-allowed' : 'pointer', opacity: busyPassId === p.id ? 0.6 : 1 }}
                         >
                           <XCircle size={14} color={brand.warning} />
                         </button>

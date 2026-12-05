@@ -2,6 +2,7 @@
 # File: D:\AttendSure_V3\backend\apps\attendance\views.py
 
 from datetime import datetime
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.decorators import action
@@ -34,6 +35,11 @@ from .services import (
 )
 
 
+def _parse_optional_int(raw) -> int | None:
+    text = str(raw or "").strip()
+    return int(text) if (text and text.isascii() and text.isdigit()) else None
+
+
 class ScanThrottle(UserRateThrottle):
     scope = "qr_scan"
 
@@ -54,11 +60,13 @@ class ScanStudentQrView(APIView):
             or request.data.get("qr_token")
             or ""
         )
-        period_id = request.data.get("schedule_id") or request.data.get("period_id")
+        period_id = _parse_optional_int(
+            request.data.get("schedule_id") or request.data.get("period_id")
+        )
         result = record_student_qr_scan(
             user=request.user,
             raw_qr=str(raw_qr),
-            period_id=int(period_id) if (period_id and str(period_id).isdigit()) else None,
+            period_id=period_id,
             client_scan_uuid=request.data.get("client_event_id") or request.data.get("client_scan_uuid"),
             latitude=request.data.get("latitude"),
             longitude=request.data.get("longitude"),
@@ -100,8 +108,7 @@ class StudentLoafingAuditView(APIView):
                 target_date = datetime.strptime(str(date_str), "%Y-%m-%d").date()
             except ValueError:
                 return Response({"error": "Invalid date format (use YYYY-MM-DD)."}, status=status.HTTP_400_BAD_REQUEST)
-        sec_id = request.data.get("section_id")
-        parsed_sec = int(sec_id) if (sec_id and str(sec_id).isdigit()) else None
+        parsed_sec = _parse_optional_int(request.data.get("section_id"))
         result = detect_daily_student_loafing(
             target_date=target_date,
             section_id=parsed_sec,
@@ -121,26 +128,30 @@ class ClassAttendanceView(APIView):
                 target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
             except ValueError:
                 pass
-        sec_id = request.query_params.get("section_id")
-        per_id = request.query_params.get("schedule_id") or request.query_params.get("period_id")
+        sec_id = _parse_optional_int(request.query_params.get("section_id"))
+        per_id = _parse_optional_int(
+            request.query_params.get("schedule_id") or request.query_params.get("period_id")
+        )
         records = get_attendance_logs(
             user=request.user,
             target_date=target_date,
-            section_id=int(sec_id) if (sec_id and str(sec_id).isdigit()) else None,
-            period_id=int(per_id) if (per_id and str(per_id).isdigit()) else None,
+            section_id=sec_id,
+            period_id=per_id,
         )
         return Response({"records": records, "total": len(records)})
 
     def post(self, request):
-        student_id = request.data.get("student_id")
-        if not student_id or not str(student_id).isdigit():
+        student_id = _parse_optional_int(request.data.get("student_id"))
+        if not student_id:
             return Response({"error": "Valid student_id is required."}, status=status.HTTP_400_BAD_REQUEST)
-        per_id = request.data.get("schedule_id") or request.data.get("period_id")
+        per_id = _parse_optional_int(
+            request.data.get("schedule_id") or request.data.get("period_id")
+        )
         log = save_manual_attendance(
             user=request.user,
-            student_id=int(student_id),
+            student_id=student_id,
             status_code=str(request.data.get("status", "PRESENT")),
-            period_id=int(per_id) if (per_id and str(per_id).isdigit()) else None,
+            period_id=per_id,
             date_str=request.data.get("attendance_date"),
         )
         record_audit_log(
@@ -153,17 +164,18 @@ class ClassAttendanceView(APIView):
         return Response({"ok": True, "success": True, "id": log.id, "status": log.status}, status=status.HTTP_201_CREATED)
 
     def put(self, request):
-        rec_id = request.data.get("id") or request.query_params.get("id")
-        if rec_id is not None and str(rec_id).strip() != "":
-            if not str(rec_id).isdigit():
+        raw_rec_id = request.data.get("id") or request.query_params.get("id")
+        if raw_rec_id is not None and str(raw_rec_id).strip() != "":
+            rec_id = _parse_optional_int(raw_rec_id)
+            if not rec_id:
                 return Response({"error": "Valid attendance record id is required."}, status=status.HTTP_400_BAD_REQUEST)
-            existing = ClassAttendance.objects.select_related("enrollment").filter(id=int(rec_id)).first()
+            existing = ClassAttendance.objects.select_related("enrollment").filter(id=rec_id).first()
             if not existing:
                 return Response({"error": "Attendance record not found."}, status=status.HTTP_404_NOT_FOUND)
             log = save_manual_attendance(
                 user=request.user,
                 student_id=existing.enrollment.student_id,
-                status_code=str(request.data.get("status", existing.status)),
+                status_code=str(request.data.get("status") or existing.status),
                 period_id=existing.class_period_id,
                 date_str=str(existing.attendance_date),
             )
@@ -181,19 +193,42 @@ class ClassAttendanceView(APIView):
         return self.put(request)
 
     def delete(self, request):
-        rec_id = request.data.get("id") or request.query_params.get("id")
-        if not rec_id or not str(rec_id).isdigit():
+        rec_id = _parse_optional_int(request.data.get("id") or request.query_params.get("id"))
+        if not rec_id:
             return Response({"error": "Valid attendance record id is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        existing = ClassAttendance.objects.select_related("enrollment__section__adviser").filter(id=int(rec_id)).first()
+        existing = (
+            ClassAttendance.objects.select_related(
+                "enrollment__section__adviser",
+                "class_period",
+            )
+            .filter(id=rec_id)
+            .first()
+        )
         if not existing:
             return Response({"error": "Attendance record not found."}, status=status.HTTP_404_NOT_FOUND)
 
         if not is_school_leader(request.user):
             teacher = resolve_teacher_for_user(request.user)
-            if not teacher or existing.enrollment_id not in get_teacher_enrollment_ids(teacher):
+            is_adviser = bool(
+                teacher
+                and existing.enrollment
+                and existing.enrollment.section
+                and existing.enrollment.section.adviser_id == teacher.id
+            )
+            is_period_teacher = bool(
+                teacher
+                and existing.class_period
+                and existing.class_period.teacher_id == teacher.id
+            )
+            if (
+                not teacher
+                or not teacher.can_handle_classes
+                or existing.enrollment_id not in get_teacher_enrollment_ids(teacher)
+                or not (is_adviser or is_period_teacher)
+            ):
                 return Response(
-                    {"error": "You can only remove attendance for your assigned students."},
+                    {"error": "You can only remove attendance for your own class period or advisory section."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
@@ -210,8 +245,9 @@ class ClassAttendanceView(APIView):
             )
             else None
         )
-        existing.delete()
-        recompute_daily_attendance(enrollment_id=enr_id, attendance_date=att_date)
+        with transaction.atomic():
+            existing.delete()
+            recompute_daily_attendance(enrollment_id=enr_id, attendance_date=att_date)
 
         _invalidate_live_attendance_caches(user_id=request.user.id, adviser_user_id=adviser_uid)
 
@@ -229,13 +265,17 @@ class MarkUnscannedAbsentView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsTeacherOrLeader]
 
     def post(self, request):
-        per_id = request.data.get("schedule_id") or request.data.get("period_id")
-        sec_id = request.data.get("section_id") or request.data.get("section")
+        per_id = _parse_optional_int(
+            request.data.get("schedule_id") or request.data.get("period_id")
+        )
+        sec_id = _parse_optional_int(
+            request.data.get("section_id") or request.data.get("section")
+        )
         date_str = request.data.get("attendance_date") or request.data.get("date")
         result = mark_unscanned_students_absent(
             user=request.user,
-            period_id=int(per_id) if (per_id and str(per_id).isdigit()) else None,
-            section_id=int(sec_id) if (sec_id and str(sec_id).isdigit()) else None,
+            period_id=per_id,
+            section_id=sec_id,
             date_str=str(date_str) if date_str else None,
         )
         record_audit_log(
@@ -274,8 +314,9 @@ class SectionStudentListView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsTeacherOrLeader]
 
     def get(self, request):
-        sec_id = request.query_params.get("section_id") or request.query_params.get("section")
-        parsed_id = int(sec_id) if (sec_id and str(sec_id).isdigit()) else None
+        parsed_id = _parse_optional_int(
+            request.query_params.get("section_id") or request.query_params.get("section")
+        )
         return Response(get_section_class_list(user=request.user, section_id=parsed_id, request=request))
 
 
@@ -283,7 +324,7 @@ class AdviserMatrixView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsTeacherOrLeader]
 
     def get(self, request):
-        sec_id = request.query_params.get("section_id")
+        sec_id = _parse_optional_int(request.query_params.get("section_id"))
         date_str = request.query_params.get("date")
         target_date = None
         if date_str:
@@ -297,7 +338,7 @@ class AdviserMatrixView(APIView):
         return Response(
             get_adviser_matrix(
                 user=request.user,
-                section_id=int(sec_id) if (sec_id and str(sec_id).isdigit()) else None,
+                section_id=sec_id,
                 target_date=target_date,
                 request=request,
             )

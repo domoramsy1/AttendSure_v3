@@ -81,6 +81,23 @@ const pickNonEmpty = (primary: unknown, fallback: string, maxLen = 180): string 
   return cleaned || fallback;
 };
 
+const pickExplicitOrFallback = (
+  raw: Record<string, unknown>,
+  keys: string[],
+  fallback: string,
+  maxLen = 180
+): string => {
+  let sawExplicitEmpty = false;
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(raw, key) && raw[key] !== undefined && raw[key] !== null) {
+      const cleaned = sanitizeText(raw[key], maxLen);
+      if (cleaned) return cleaned;
+      sawExplicitEmpty = true;
+    }
+  }
+  return sawExplicitEmpty ? '' : fallback;
+};
+
 const safeLogo = (val: unknown): string | null => {
   const str = typeof val === 'string' ? val.trim() : '';
   if (!str || !isSafeImageUrl(str)) return null;
@@ -99,29 +116,33 @@ const normalizeSchoolPayload = (
     40
   );
   const resolvedName = pickNonEmpty(raw.school_name || raw.name, prev.school_name, 180);
-  const resolvedShort = pickNonEmpty(raw.short_name, prev.short_name, 40);
-  const resolvedRegion = pickNonEmpty(raw.region, prev.region, 100);
-  const resolvedDivision = pickNonEmpty(raw.division, prev.division, 120);
-  const resolvedDistrict = pickNonEmpty(raw.district, prev.district, 120);
-  const resolvedAddress = pickNonEmpty(raw.address || raw.school_address, prev.address, 240);
-  const resolvedContact = pickNonEmpty(
-    raw.contact_number || raw.school_contact,
+  const resolvedShort = pickExplicitOrFallback(raw, ['short_name'], prev.short_name, 40);
+  const resolvedRegion = pickExplicitOrFallback(raw, ['region'], prev.region, 100);
+  const resolvedDivision = pickExplicitOrFallback(raw, ['division'], prev.division, 120);
+  const resolvedDistrict = pickExplicitOrFallback(raw, ['district'], prev.district, 120);
+  const resolvedAddress = pickExplicitOrFallback(raw, ['address', 'school_address'], prev.address, 240);
+  const resolvedContact = pickExplicitOrFallback(
+    raw,
+    ['contact_number', 'school_contact'],
     prev.contact_number,
     60
   );
-  const resolvedEmail = pickNonEmpty(raw.email || raw.school_email, prev.email, 120);
-  const resolvedPrincipal = pickNonEmpty(
-    raw.principal_name || raw.school_head,
+  const resolvedEmail = pickExplicitOrFallback(raw, ['email', 'school_email'], prev.email, 120);
+  const resolvedPrincipal = pickExplicitOrFallback(
+    raw,
+    ['principal_name', 'school_head'],
     prev.principal_name,
     140
   );
-  const resolvedPrincipalTitle = pickNonEmpty(
-    raw.principal_title || raw.school_head_title,
+  const resolvedPrincipalTitle = pickExplicitOrFallback(
+    raw,
+    ['principal_title', 'school_head_title'],
     prev.principal_title,
     100
   );
-  const resolvedAcademicYear = pickNonEmpty(
-    raw.academic_year || raw.active_school_year || raw.school_year,
+  const resolvedAcademicYear = pickExplicitOrFallback(
+    raw,
+    ['academic_year', 'active_school_year', 'school_year'],
     prev.academic_year,
     30
   );

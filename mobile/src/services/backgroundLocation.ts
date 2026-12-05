@@ -10,6 +10,7 @@ import { AppState, Platform } from 'react-native';
 import { getValidAccessToken, isJwtString } from '../api/client';
 import { getServerBaseUrl, cleanUrl, SERVER_URL_STORAGE_KEY } from './configService';
 import { getOrCreateDeviceUuid } from './deviceService';
+import { toServerSyncedTimestampMs } from '../utils/formatters';
 import {
   enqueueOfflineHeartbeat,
   flushUnifiedOfflineGpsPings,
@@ -134,7 +135,7 @@ export async function collectPhoneTelemetry(
       ? Math.round(rawSpeed * 100) / 100
       : null;
 
-  const gpsTimestampMs = Math.round(location.timestamp || Date.now());
+  const gpsTimestampMs = toServerSyncedTimestampMs(location.timestamp || Date.now());
 
   return {
     latitude: Number(location.coords.latitude.toFixed(6)),
@@ -297,12 +298,20 @@ export async function startTeacherBackgroundTracking(): Promise<{
     return { started: false, reason: 'Background GPS tracking runs on Android and iOS phones.' };
   }
 
-  const fg = await Location.requestForegroundPermissionsAsync();
+  const fgExisting = await Location.getForegroundPermissionsAsync().catch(() => null);
+  const fg =
+    fgExisting?.status === 'granted'
+      ? fgExisting
+      : await Location.requestForegroundPermissionsAsync();
   if (fg.status !== 'granted') {
     return { started: false, reason: 'Location permission is required while on duty.' };
   }
 
-  const bg = await Location.requestBackgroundPermissionsAsync();
+  const bgExisting = await Location.getBackgroundPermissionsAsync().catch(() => null);
+  const bg =
+    bgExisting?.status === 'granted'
+      ? bgExisting
+      : await Location.requestBackgroundPermissionsAsync();
   if (bg.status !== 'granted') {
     return {
       started: false,

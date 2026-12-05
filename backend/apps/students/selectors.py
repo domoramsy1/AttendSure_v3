@@ -22,6 +22,7 @@ def get_students_for_user(
     section_id: int | None = None,
     grade_level_id: int | None = None,
     school_year_id: int | None = None,
+    include_advised_all_statuses: bool = False,
 ):
     active_enrollments = Prefetch(
         "enrollments",
@@ -69,7 +70,20 @@ def get_students_for_user(
         teacher = resolve_teacher_for_user(user)
         if not teacher or not teacher.can_handle_classes:
             return qs.none()
-        qs = qs.filter(id__in=get_teacher_student_ids(teacher))
+        allowed_ids = get_teacher_student_ids(teacher)
+        if include_advised_all_statuses:
+            from apps.school.models import Section
+
+            advised_sec_ids = set(
+                Section.objects.filter(adviser=teacher, is_active=True).values_list("id", flat=True)
+            )
+            if advised_sec_ids:
+                allowed_ids = allowed_ids | set(
+                    Enrollment.objects.filter(section_id__in=advised_sec_ids).values_list(
+                        "student_id", flat=True
+                    )
+                )
+        qs = qs.filter(id__in=allowed_ids)
     return qs.distinct()
 
 

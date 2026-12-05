@@ -160,12 +160,15 @@ export const ScheduleFormModal: React.FC<ScheduleFormModalProps> = ({
                   onSelect={(val) => setPeriodForm((p) => ({ ...p, subject: val }))}
                 />
 
-                <Text style={styles.inputLabel}>Assigned Teacher *</Text>
+                <Text style={styles.inputLabel}>Assigned Teacher</Text>
                 <ChipRow
-                  options={teachers.map((t) => ({
-                    key: String(t.id),
-                    label: t.full_name || `${t.first_name} ${t.last_name}`,
-                  }))}
+                  options={[
+                    { key: '', label: 'Unassigned' },
+                    ...teachers.map((t) => ({
+                      key: String(t.id),
+                      label: t.full_name || `${t.first_name} ${t.last_name}`,
+                    })),
+                  ]}
                   selected={periodForm.teacher}
                   onSelect={(val) => setPeriodForm((p) => ({ ...p, teacher: val }))}
                 />

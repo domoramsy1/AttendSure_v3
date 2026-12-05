@@ -37,6 +37,7 @@ import { ENDPOINTS } from '../api/endpoints';
 import { getServerBaseUrl } from '../services/configService';
 import { cacheMobileClassLists } from '../services/offlineQueue';
 import { format12HourTime } from '../services/telemetryService';
+import { getManilaDateString, getManilaParts, getServerNow } from '../utils/formatters';
 import { type ThemePalette } from '../constants/theme';
 import { TabType } from '../navigation/MainTabNavigator';
 import { canViewClassList } from '../utils/permissions';
@@ -128,19 +129,21 @@ interface DashboardProps {
   onNavigate?: (tab: TabType) => void;
 }
 
-const getLocalTodayStr = (): string => {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-};
+const getLocalTodayStr = (): string => getManilaDateString(getServerNow());
 
 const getGreeting = (): string => {
-  const hour = new Date().getHours();
+  const hour = getManilaParts(getServerNow()).hour;
   if (hour < 12) return 'Good morning';
   if (hour < 17) return 'Good afternoon';
   return 'Good evening';
+};
+
+const formatDtrSlotWithMeridiem = (rawTime?: string | null, meridiem?: 'AM' | 'PM'): string | null => {
+  const clean = String(rawTime || '').trim();
+  if (!clean) return null;
+  if (/(AM|PM)$/i.test(clean)) return clean;
+  const normalized = clean.replace(/^0(\d):/, '$1:');
+  return meridiem ? `${normalized} ${meridiem}` : normalized;
 };
 
 export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
@@ -544,7 +547,7 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
         void flushOfflineRecords();
       }
 
-      setLastSyncTime(format12HourTime(new Date()));
+      setLastSyncTime(format12HourTime(getServerNow()));
     } finally {
       if (abortControllerRef.current === controller) {
         dynamicFetchInFlightRef.current = false;
@@ -816,7 +819,10 @@ export const DashboardScreen: React.FC<DashboardProps> = ({ onNavigate }) => {
           isOfficiallyOnDuty={isOfficiallyOnDuty}
           hasCheckedInToday={hasCheckedInToday}
           hasCheckedOutToday={hasCheckedOutToday}
-          arrivalTime={todayDtrRow?.am_arrival || todayDtrRow?.pm_arrival}
+          arrivalTime={
+            formatDtrSlotWithMeridiem(todayDtrRow?.am_arrival, 'AM') ||
+            formatDtrSlotWithMeridiem(todayDtrRow?.pm_arrival, 'PM')
+          }
           isInsideCampusPerimeter={isInsideCampusPerimeter}
           liveDistanceMeters={liveDistanceMeters}
           allowClassViews={allowClassViews}

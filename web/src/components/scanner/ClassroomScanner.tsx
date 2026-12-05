@@ -14,7 +14,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { useAlert } from '../../context/AlertContext';
 import { isSafeImageUrl } from '../../theme/tokens';
 import { formatDayOfWeekLabel, periodRunsToday } from '../../utils/scheduleAlarms';
-import { formatTime12h } from '../../utils/timeFormat';
+import { formatTime12h, getManilaParts, getServerNow } from '../../utils/timeFormat';
 import {
   enqueueDesktopOfflineScan,
   generateClientEventId,
@@ -128,7 +128,7 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
   const { showAlert } = useAlert();
   const { isOnline, isSyncing: syncingOffline, pendingCount, syncNow } = useDesktopSyncStatus();
 
-  const todayJsDay = useMemo(() => new Date().getDay(), []);
+  const todayJsDay = useMemo(() => getManilaParts(getServerNow()).dayOfWeek, []);
 
   const warmPeriods = useMemo(() => {
     const localCached = loadCachedDesktopClassLists();
@@ -258,7 +258,7 @@ export const ClassroomScanner: React.FC<ClassroomScannerProps> = ({ onClose, isM
           return;
         }
 
-        const scannedAtIso = new Date().toISOString();
+        const scannedAtIso = getServerNow().toISOString();
         const matched = localCheck.matchedStudent;
         const queued = enqueueDesktopOfflineScan({
           client_event_id: scanUuid,

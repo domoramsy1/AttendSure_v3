@@ -95,6 +95,8 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
         const params: Record<string, string> = { nocache: '1' };
         if (typeFilter !== 'ALL') params.incident_type = typeFilter;
         if (statusFilter !== 'ALL') params.status = statusFilter;
+        if (dateFrom) params.date_from = dateFrom;
+        if (dateTo) params.date_to = dateTo;
 
         const res = await apiClient.get(API_ROUTES.campus.loafing, {
           params,
@@ -125,7 +127,7 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
         if (!controller.signal.aborted && !silent) setLoading(false);
       }
     },
-    [typeFilter, statusFilter, showAlert]
+    [typeFilter, statusFilter, dateFrom, dateTo, showAlert]
   );
 
   useEffect(() => {
@@ -134,6 +136,7 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
   }, [fetchIncidents]);
 
   const handleRunClassAudit = async () => {
+    if (auditing) return;
     setAuditing(true);
     try {
       const res = await apiClient.post(API_ROUTES.campus.loafingAudit, {});
@@ -165,7 +168,7 @@ export const LoafingMonitorPanel: React.FC<LoafingMonitorPanelProps> = ({ onInci
     incident: LoafingIncidentItem,
     nextStatus: 'CONFIRMED_LOAFING' | 'RETURNED' | 'EXCUSED'
   ) => {
-    if (!isLeader) return;
+    if (!isLeader || resolvingId !== null) return;
     const incidentId = incident.id;
     setResolvingId(incidentId);
     try {

@@ -69,6 +69,31 @@ class DepartmentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Department
         fields = ["id", "code", "name"]
+        extra_kwargs = {
+            "code": {"required": False, "allow_blank": True},
+        }
+
+    def validate_name(self, value: str) -> str:
+        clean = clean_text(value, 100)
+        if not clean:
+            raise serializers.ValidationError("Department name is required.")
+        qs = Department.objects.filter(name__iexact=clean)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A department with this name already exists.")
+        return clean
+
+    def validate_code(self, value: str) -> str:
+        clean = clean_text(value, 32).upper()
+        if not clean:
+            return ""
+        qs = Department.objects.filter(code__iexact=clean)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A department with this code already exists.")
+        return clean
 
 
 class PositionTitleSerializer(serializers.ModelSerializer):
@@ -141,12 +166,12 @@ class TeacherProfileSerializer(StaffAccountValidationMixin, serializers.ModelSer
 
     first_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
     last_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
-    email = serializers.EmailField(max_length=150, required=False, allow_blank=True, default="")
+    email = serializers.EmailField(max_length=150, required=False, allow_blank=True)
     username = serializers.CharField(max_length=150, required=False, allow_blank=True)
-    is_active = serializers.BooleanField(required=False, default=True)
-    role = serializers.CharField(required=False, default="TEACHER")
-    department = serializers.CharField(required=False, allow_blank=True, default="")
-    position = serializers.CharField(required=False, allow_blank=True, default="")
+    is_active = serializers.BooleanField(required=False)
+    role = serializers.CharField(required=False)
+    department = serializers.CharField(required=False, allow_blank=True)
+    position = serializers.CharField(required=False, allow_blank=True)
     photo = FlexibleImageField(required=False, allow_null=True)
     photo_url = serializers.SerializerMethodField()
     remove_photo = serializers.BooleanField(required=False, write_only=True, default=False)
@@ -191,7 +216,28 @@ class TeacherProfileSerializer(StaffAccountValidationMixin, serializers.ModelSer
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "user", "qr_token", "device_bound_at", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "user",
+            "qr_token",
+            "bound_device_id",
+            "device_model",
+            "device_bound_at",
+            "created_at",
+            "updated_at",
+        ]
+
+    def to_internal_value(self, data):
+        mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
+        if "can_handle_classes" in mutable:
+            mutable.pop("can_teach", None)
+        elif "can_teach" in mutable:
+            mutable["can_handle_classes"] = mutable.pop("can_teach")
+        if "contact_number" not in mutable and "phone_number" in mutable:
+            mutable["contact_number"] = mutable.pop("phone_number")
+        else:
+            mutable.pop("phone_number", None)
+        return super().to_internal_value(mutable)
 
     def get_photo_url(self, obj: TeacherProfile) -> str | None:
         return build_media_url(obj.photo, self.context.get("request"))
@@ -350,15 +396,15 @@ _UNSET = object()
 
 
 class UserAccountSerializer(StaffAccountValidationMixin, serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, required=False, allow_blank=False)
-    role = serializers.CharField(required=False, default="TEACHER")
-    middle_name = serializers.CharField(required=False, allow_blank=True, default="")
-    suffix = serializers.CharField(required=False, allow_blank=True, default="")
-    contact_number = serializers.CharField(required=False, allow_blank=True, default="")
-    employee_id = serializers.CharField(required=False, allow_blank=True, default="")
-    department = serializers.CharField(required=False, allow_blank=True, default="")
-    position = serializers.CharField(required=False, allow_blank=True, default="")
-    can_handle_classes = serializers.BooleanField(required=False, default=True)
+    password = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    role = serializers.CharField(required=False)
+    middle_name = serializers.CharField(required=False, allow_blank=True)
+    suffix = serializers.CharField(required=False, allow_blank=True)
+    contact_number = serializers.CharField(required=False, allow_blank=True)
+    employee_id = serializers.CharField(required=False, allow_blank=True)
+    department = serializers.CharField(required=False, allow_blank=True)
+    position = serializers.CharField(required=False, allow_blank=True)
+    can_handle_classes = serializers.BooleanField(required=False)
     photo = FlexibleImageField(required=False, allow_null=True)
     remove_photo = serializers.BooleanField(required=False, write_only=True, default=False)
     teacher_id = serializers.IntegerField(source="teacher_profile.id", read_only=True, allow_null=True)
@@ -399,18 +445,25 @@ class UserAccountSerializer(StaffAccountValidationMixin, serializers.ModelSerial
         )
 
     def validate_password(self, value: str) -> str:
+        if not value:
+            return ""
         validate_password(value)
         return value
 
     def to_internal_value(self, data):
         mutable = {k: data.get(k) for k in data.keys()} if hasattr(data, "keys") else dict(data)
         if "contact_number" not in mutable and "phone_number" in mutable:
-            mutable["contact_number"] = mutable["phone_number"]
+            mutable["contact_number"] = mutable.pop("phone_number")
+        else:
+            mutable.pop("phone_number", None)
         if "can_handle_classes" not in mutable:
             if "can_teach" in mutable:
-                mutable["can_handle_classes"] = mutable["can_teach"]
+                mutable["can_handle_classes"] = mutable.pop("can_teach")
             elif "is_teaching" in mutable:
-                mutable["can_handle_classes"] = mutable["is_teaching"]
+                mutable["can_handle_classes"] = mutable.pop("is_teaching")
+        else:
+            mutable.pop("can_teach", None)
+            mutable.pop("is_teaching", None)
         return super().to_internal_value(mutable)
 
     def to_representation(self, instance) -> dict:
@@ -477,12 +530,17 @@ class UserAccountSerializer(StaffAccountValidationMixin, serializers.ModelSerial
             defaults={"role": clean_role},
         )
 
-        try:
-            emp_code = validate_unique_employee_id(
-                employee_id or f"EMP-{user.id:04d}", required=True
-            )
-        except serializers.ValidationError as exc:
-            raise serializers.ValidationError({"employee_id": exc.detail})
+        if employee_id:
+            try:
+                emp_code = validate_unique_employee_id(employee_id, required=True)
+            except serializers.ValidationError as exc:
+                raise serializers.ValidationError({"employee_id": exc.detail})
+        else:
+            emp_code = f"EMP-{user.id:04d}"
+            counter = 1
+            while TeacherProfile.objects.filter(employee_id__iexact=emp_code).exists():
+                emp_code = f"EMP-{user.id:04d}-{counter}"
+                counter += 1
 
         teacher = TeacherProfile.objects.create(
             user=user,
@@ -750,6 +808,9 @@ def _build_audit_summary(obj: AuditLog) -> str:
     if action == "DEV_REJECT":
         emp = str(data.get("employee_id") or "").strip()
         target = f"teacher {emp}" if emp else f"teacher{record_ref}"
+        reason = str(data.get("reason") or "").strip().lower()
+        if "mismatch" in reason:
+            return f"Blocked sign-in or check-in from a different phone for {target}."
         return f"Blocked pairing a phone already linked to another teacher for {target}."
 
     if action == "RESET_DEV":

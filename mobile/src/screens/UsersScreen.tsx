@@ -252,6 +252,7 @@ export const UsersScreen: React.FC = () => {
     contactCheck.isTaken;
 
   const handleSave = async () => {
+    if (saving) return;
     if (isCheckingFields) {
       showNotice('Checking Details', 'Please wait a moment while we verify your entries.');
       return;
@@ -271,8 +272,16 @@ export const UsersScreen: React.FC = () => {
       showNotice('Username Required', 'Please enter a username.');
       return;
     }
+    if (!form.first_name.trim() || !form.last_name.trim()) {
+      showNotice('Name Required', 'First name and last name are required.');
+      return;
+    }
     if (!editing && form.password.trim().length < 8) {
       showNotice('Password Required', 'New user passwords must be at least 8 characters.');
+      return;
+    }
+    if (editing && form.password.trim().length > 0 && form.password.trim().length < 8) {
+      showNotice('Password Too Short', 'New password must be at least 8 characters.');
       return;
     }
     setSaving(true);

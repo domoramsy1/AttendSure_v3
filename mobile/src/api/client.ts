@@ -13,6 +13,7 @@ import {
   markServerReachable,
   cleanUrl,
 } from '../services/configService';
+import { syncServerClockFromHeaders, syncServerClockFromMs } from '../utils/formatters';
 
 let cachedSecureStore: typeof SecureStoreType | null | undefined;
 const getSecureStore = (): typeof SecureStoreType | null => {
@@ -385,10 +386,21 @@ apiClient.interceptors.request.use(
 
 apiClient.interceptors.response.use(
   (response) => {
+    syncServerClockFromHeaders(response.headers as Record<string, unknown>);
+    if (
+      response.data &&
+      typeof response.data === 'object' &&
+      'server_time_ms' in response.data
+    ) {
+      syncServerClockFromMs((response.data as { server_time_ms?: unknown }).server_time_ms);
+    }
     markServerReachable(response.config?.baseURL);
     return response;
   },
   async (error: AxiosError) => {
+    if (error.response?.headers) {
+      syncServerClockFromHeaders(error.response.headers as Record<string, unknown>);
+    }
     // Never retry or invalidate server cache when a request was intentionally cancelled on unmount
     if (axios.isCancel(error) || error.code === 'ERR_CANCELED') {
       return Promise.reject(error);

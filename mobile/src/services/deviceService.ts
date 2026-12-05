@@ -39,6 +39,22 @@ function getApplicationModule(): typeof ApplicationType | null {
 // In-memory cache to prevent repeated storage disk reads
 let cachedDeviceUuid: string | null = null;
 
+function withStorageTimeout<T>(promise: Promise<T>, timeoutMs = 4000): Promise<T | null> {
+  return new Promise<T | null>((resolve) => {
+    const timer = setTimeout(() => resolve(null), timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(null);
+      }
+    );
+  });
+}
+
 function readWebStorageSafe(key: string): string | null {
   try {
     if (typeof localStorage !== 'undefined') {
@@ -88,7 +104,7 @@ export const getOrCreateDeviceUuid = async (): Promise<string> => {
 
     // 1. Prefer hardware-encrypted SecureStore when available
     const secureExisting = SecureStore
-      ? await SecureStore.getItemAsync(SECURE_DEVICE_UUID_KEY).catch(() => null)
+      ? await withStorageTimeout(SecureStore.getItemAsync(SECURE_DEVICE_UUID_KEY))
       : null;
     if (secureExisting && secureExisting.trim().length > 0) {
       const clean = secureExisting.trim();
@@ -98,7 +114,7 @@ export const getOrCreateDeviceUuid = async (): Promise<string> => {
     }
 
     // 2. Migrate any previously saved AsyncStorage hardware ID to keep 1-to-1 bindings intact
-    const asyncExisting = await AsyncStorage.getItem(SECURE_DEVICE_UUID_KEY).catch(() => null);
+    const asyncExisting = await withStorageTimeout(AsyncStorage.getItem(SECURE_DEVICE_UUID_KEY));
     if (asyncExisting && asyncExisting.trim().length > 0) {
       const clean = asyncExisting.trim();
       cachedDeviceUuid = clean;
@@ -116,7 +132,7 @@ export const getOrCreateDeviceUuid = async (): Promise<string> => {
       if (Application && Platform.OS === 'android' && typeof Application.getAndroidId === 'function') {
         hardwareSeed = Application.getAndroidId();
       } else if (Application && Platform.OS === 'ios' && typeof Application.getIosIdForVendorAsync === 'function') {
-        hardwareSeed = await Application.getIosIdForVendorAsync();
+        hardwareSeed = await withStorageTimeout(Application.getIosIdForVendorAsync());
       }
     } catch {}
 
@@ -133,13 +149,15 @@ export const getOrCreateDeviceUuid = async (): Promise<string> => {
     }
 
     const writeOps: Array<Promise<unknown>> = [
-      AsyncStorage.setItem(SECURE_DEVICE_UUID_KEY, generated),
+      withStorageTimeout(AsyncStorage.setItem(SECURE_DEVICE_UUID_KEY, generated)),
     ];
     if (SecureStore) {
       writeOps.push(
-        SecureStore.setItemAsync(SECURE_DEVICE_UUID_KEY, generated, {
-          keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-        })
+        withStorageTimeout(
+          SecureStore.setItemAsync(SECURE_DEVICE_UUID_KEY, generated, {
+            keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+          })
+        )
       );
     }
     await Promise.allSettled(writeOps);

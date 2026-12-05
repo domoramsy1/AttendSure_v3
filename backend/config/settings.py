@@ -7,6 +7,7 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
+from corsheaders.defaults import default_headers as _DEFAULT_CORS_HEADERS
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
@@ -71,6 +72,11 @@ if DEBUG or "test" in sys.argv:
             ALLOWED_HOSTS.append(_safe_host)
 
 _DESKTOP_APP_ORIGIN = "app://attendsure"
+_TAILSCALE_FUNNEL_HOST = "attendsure.tailfda8ed.ts.net"
+_TAILSCALE_FUNNEL_ORIGIN = f"https://{_TAILSCALE_FUNNEL_HOST}"
+
+if _TAILSCALE_FUNNEL_HOST not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_TAILSCALE_FUNNEL_HOST)
 
 CSRF_TRUSTED_ORIGINS = [
     o.strip()
@@ -80,8 +86,9 @@ CSRF_TRUSTED_ORIGINS = [
     ).split(",")
     if o.strip() and o.strip() != "*"
 ]
-if _DESKTOP_APP_ORIGIN not in CSRF_TRUSTED_ORIGINS:
-    CSRF_TRUSTED_ORIGINS.append(_DESKTOP_APP_ORIGIN)
+for _required_csrf_origin in (_DESKTOP_APP_ORIGIN, _TAILSCALE_FUNNEL_ORIGIN):
+    if _required_csrf_origin not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(_required_csrf_origin)
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -246,7 +253,12 @@ SIMPLE_JWT = {
 
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOW_CREDENTIALS = True
-CORS_EXPOSE_HEADERS = ["Content-Disposition"]
+CORS_ALLOW_HEADERS = [
+    *_DEFAULT_CORS_HEADERS,
+    "x-device-id",
+    "x-client-platform",
+]
+CORS_EXPOSE_HEADERS = ["Content-Disposition", "X-Server-Time-Ms", "Date"]
 _DEFAULT_CORS_ORIGINS = (
     "https://attendsure.tailfda8ed.ts.net,"
     "app://attendsure,"
@@ -268,8 +280,9 @@ CORS_ALLOWED_ORIGINS = [
     for o in os.getenv("CORS_ALLOWED_ORIGINS", _DEFAULT_CORS_ORIGINS).split(",")
     if o.strip() and o.strip() != "*"
 ]
-if _DESKTOP_APP_ORIGIN not in CORS_ALLOWED_ORIGINS:
-    CORS_ALLOWED_ORIGINS.append(_DESKTOP_APP_ORIGIN)
+for _required_cors_origin in (_DESKTOP_APP_ORIGIN, _TAILSCALE_FUNNEL_ORIGIN):
+    if _required_cors_origin not in CORS_ALLOWED_ORIGINS:
+        CORS_ALLOWED_ORIGINS.append(_required_cors_origin)
 
 if DEBUG:
     for _lan_ip in _DETECTED_LAN_IPS:

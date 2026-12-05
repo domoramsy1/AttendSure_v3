@@ -2,12 +2,15 @@
 # File: D:\AttendSure_V3\backend\apps\accounts\services.py
 
 # D:\AttendSure_V3\backend\apps\accounts\services.py
+import hmac
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
+from django.utils.html import strip_tags
 from rest_framework import serializers as drf_serializers
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from common.audit import record_audit_log
@@ -104,7 +107,173 @@ def build_user_session_payload(*, user, request=None) -> dict:
     }
 
 
-def authenticate_with_identifier(*, identifier: str, password: str, request=None) -> dict:
+def _blacklist_user_refresh_tokens(user) -> None:
+    """Invalidates all existing JWT refresh tokens for a user."""
+    if not user or not getattr(user, "id", None):
+        return
+    outstanding_tokens = list(OutstandingToken.objects.filter(user=user))
+    if outstanding_tokens:
+        BlacklistedToken.objects.bulk_create(
+            [BlacklistedToken(token=ot) for ot in outstanding_tokens],
+            ignore_conflicts=True,
+        )
+
+
+def _enforce_mobile_login_device_binding(
+    *,
+    user,
+    device_id: str,
+    device_model: str = "",
+    request=None,
+) -> TeacherProfile:
+    """
+    Enforces strict 1-to-1 phone binding during mobile sign-in:
+    - Blocks a second phone from signing into an already-bound account.
+    - Blocks a second teacher from signing into a phone already bound to another teacher.
+    - Binds the phone atomically on first mobile sign-in or after Admin/Principal Reset Phone Lock.
+    """
+    clean_device_id = strip_tags(str(device_id or "")).strip()[:128]
+    clean_model = strip_tags(str(device_model or "")).strip()[:100]
+    if not clean_device_id:
+        raise AppError(
+            "DEVICE_ID_REQUIRED",
+            "Your phone ID is required to sign in on the mobile app. Please restart AttendSure and try again.",
+            400,
+        )
+
+    rejection: dict | None = None
+    bound_teacher: TeacherProfile | None = None
+
+    with transaction.atomic():
+        teacher = (
+            TeacherProfile.objects.select_for_update()
+            .filter(user=user)
+            .first()
+        )
+
+        existing_owner_qs = (
+            TeacherProfile.objects.select_for_update()
+            .filter(bound_device_id=clean_device_id)
+            .exclude(user_id=user.id)
+            .only("id", "employee_id", "user_id")
+        )
+        existing_owner = existing_owner_qs.first()
+        if existing_owner is not None:
+            rejection = {
+                "code": "DEVICE_ALREADY_BOUND",
+                "message": "This phone is already linked to another teacher account. Ask your Principal or Admin to reset the phone lock first.",
+                "record_id": teacher.id if teacher else user.id,
+                "table_name": TeacherProfile._meta.db_table,
+                "audit_data": {
+                    "employee_id": teacher.employee_id if teacher else user.username,
+                    "existing_owner_id": existing_owner.id,
+                    "reason": "login_device_already_bound",
+                },
+            }
+        elif teacher is not None and teacher.bound_device_id:
+            if not hmac.compare_digest(str(teacher.bound_device_id), clean_device_id):
+                rejection = {
+                    "code": "DEVICE_MISMATCH",
+                    "message": "This account is already linked to another phone. If you changed phones, ask your Principal or Admin to reset your phone lock.",
+                    "record_id": teacher.id,
+                    "table_name": teacher._meta.db_table,
+                    "audit_data": {
+                        "employee_id": teacher.employee_id,
+                        "reason": "login_device_mismatch",
+                    },
+                }
+            else:
+                if clean_model and not (teacher.device_model or "").strip():
+                    teacher.device_model = clean_model
+                    teacher.save(update_fields=["device_model", "updated_at"])
+                bound_teacher = teacher
+        else:
+            now = timezone.now()
+            if teacher is None:
+                emp_code = f"EMP-{user.id:04d}"
+                if TeacherProfile.objects.filter(employee_id__iexact=emp_code).exists():
+                    emp_code = f"EMP-{user.id:04d}-{user.id}"
+                try:
+                    with transaction.atomic():
+                        teacher = TeacherProfile.objects.create(
+                            user=user,
+                            employee_id=emp_code,
+                            bound_device_id=clean_device_id,
+                            device_model=clean_model or None,
+                            device_bound_at=now,
+                        )
+                except IntegrityError:
+                    rejection = {
+                        "code": "DEVICE_ALREADY_BOUND",
+                        "message": "This phone is already linked to another teacher account. Ask your Principal or Admin to reset the phone lock first.",
+                        "record_id": user.id,
+                        "table_name": TeacherProfile._meta.db_table,
+                        "audit_data": {
+                            "employee_id": user.username,
+                            "reason": "login_device_already_bound",
+                        },
+                    }
+                else:
+                    bound_teacher = teacher
+            else:
+                teacher.bound_device_id = clean_device_id
+                if clean_model:
+                    teacher.device_model = clean_model
+                teacher.device_bound_at = now
+                try:
+                    with transaction.atomic():
+                        teacher.save(
+                            update_fields=[
+                                "bound_device_id",
+                                "device_model",
+                                "device_bound_at",
+                                "updated_at",
+                            ]
+                        )
+                except IntegrityError:
+                    rejection = {
+                        "code": "DEVICE_ALREADY_BOUND",
+                        "message": "This phone is already linked to another teacher account. Ask your Principal or Admin to reset the phone lock first.",
+                        "record_id": teacher.id,
+                        "table_name": teacher._meta.db_table,
+                        "audit_data": {
+                            "employee_id": teacher.employee_id,
+                            "reason": "login_device_already_bound",
+                        },
+                    }
+                else:
+                    bound_teacher = teacher
+
+    if rejection is not None:
+        record_audit_log(
+            request=request,
+            table_name=rejection["table_name"],
+            record_id=rejection["record_id"],
+            action="DEV_REJECT",
+            new_data=rejection["audit_data"],
+        )
+        raise AppError(rejection["code"], rejection["message"], 403)
+
+    if bound_teacher is not None:
+        hydrated_teacher = (
+            TeacherProfile.objects.select_related("user", "department", "position")
+            .filter(pk=bound_teacher.pk)
+            .first()
+        )
+        bound_teacher = hydrated_teacher or bound_teacher
+        setattr(user, "_resolved_teacher_profile", bound_teacher)
+    return bound_teacher
+
+
+def authenticate_with_identifier(
+    *,
+    identifier: str,
+    password: str,
+    request=None,
+    device_id: str = "",
+    device_model: str = "",
+    client_platform: str = "",
+) -> dict:
     clean_identifier = clean_text(identifier, 150)
     if not clean_identifier or not password:
         raise AppError("MISSING_CREDENTIALS", "Username or Employee ID and password are required.", 400)
@@ -184,6 +353,20 @@ def authenticate_with_identifier(*, identifier: str, password: str, request=None
 
     if profile:
         profile.reset_failed_attempts()
+
+    clean_device_id = strip_tags(str(device_id or "")).strip()[:128]
+    clean_platform = strip_tags(str(client_platform or "")).strip().lower()[:32]
+    is_mobile_signin = bool(clean_device_id) or clean_platform in ("android", "ios", "mobile")
+
+    if is_mobile_signin:
+        _enforce_mobile_login_device_binding(
+            user=authenticated_user,
+            device_id=clean_device_id,
+            device_model=device_model,
+            request=request,
+        )
+        # Invalidate prior refresh tokens so only the active bound phone holds a live mobile refresh token
+        _blacklist_user_refresh_tokens(authenticated_user)
 
     refresh = RefreshToken.for_user(authenticated_user)
     user_payload = build_user_session_payload(user=authenticated_user, request=request)
@@ -295,6 +478,7 @@ def reset_teacher_bound_device(*, teacher_id: int) -> TeacherProfile:
             "updated_at",
         ]
     )
+    _blacklist_user_refresh_tokens(teacher.user)
     return teacher
 
 

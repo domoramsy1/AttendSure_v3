@@ -31,7 +31,7 @@ import {
   type ThemePalette,
 } from '../constants/theme';
 import { canManageSchoolSetup } from '../utils/permissions';
-import { toTimeInputValue } from '../utils/formatters';
+import { getManilaDateString, toTimeInputValue } from '../utils/formatters';
 import { confirmAction, showNotice } from '../utils/helpers';
 import { getServerBaseUrl } from '../services/configService';
 import ChipRow from '../components/common/ChipRow';
@@ -131,7 +131,7 @@ export const SchedulesScreen: React.FC = () => {
   });
 
   const [holidayForm, setHolidayForm] = useState<HolidayFormState>({
-    date: new Date().toISOString().slice(0, 10),
+    date: getManilaDateString(),
     type: 'HOLIDAY',
     title: '',
   });
@@ -194,8 +194,7 @@ export const SchedulesScreen: React.FC = () => {
     if (!modalOpen) return;
     if (
       subTab === 'PERIODS' &&
-      periodForm.section &&
-      periodForm.teacher &&
+      (periodForm.section || periodForm.teacher) &&
       periodForm.start_time &&
       periodForm.end_time
     ) {
@@ -206,8 +205,8 @@ export const SchedulesScreen: React.FC = () => {
             signal: controller.signal,
             params: {
               type: 'period',
-              section_id: periodForm.section,
-              teacher_id: periodForm.teacher,
+              section_id: periodForm.section || undefined,
+              teacher_id: periodForm.teacher || undefined,
               day_of_week: periodForm.day_of_week,
               start_time: periodForm.start_time,
               end_time: periodForm.end_time,
@@ -310,7 +309,7 @@ export const SchedulesScreen: React.FC = () => {
       setDeptForm({ code: '', name: '' });
     } else {
       setHolidayForm({
-        date: new Date().toISOString().slice(0, 10),
+        date: getManilaDateString(),
         type: 'HOLIDAY',
         title: '',
       });
@@ -404,73 +403,140 @@ export const SchedulesScreen: React.FC = () => {
   };
 
   const handleSave = async () => {
+    if (saving) return;
+    const endpoint = getEndpointForTab(subTab);
+    let payload: Record<string, unknown> = {};
+
+    if (subTab === 'PERIODS') {
+      const startTime = toTimeInputValue(periodForm.start_time, periodForm.start_time);
+      const endTime = toTimeInputValue(periodForm.end_time, periodForm.end_time);
+      if (!periodForm.section) {
+        showNotice('Section Required', 'Please select a class section.');
+        return;
+      }
+      if (!periodForm.subject) {
+        showNotice('Subject Required', 'Please select a subject.');
+        return;
+      }
+      if (!startTime || !endTime || startTime >= endTime) {
+        showNotice('Invalid Time', 'End time must be later than start time.');
+        return;
+      }
+      payload = {
+        section: Number(periodForm.section),
+        subject: Number(periodForm.subject),
+        teacher: periodForm.teacher ? Number(periodForm.teacher) : null,
+        day_of_week: periodForm.day_of_week,
+        start_time: startTime,
+        end_time: endTime,
+      };
+    } else if (subTab === 'SECTIONS') {
+      const cleanName = cleanText(sectionForm.name, 80);
+      if (!sectionForm.grade_level) {
+        showNotice('Grade Level Required', 'Please select a grade level.');
+        return;
+      }
+      if (!cleanName) {
+        showNotice('Section Name Required', 'Please enter a section name.');
+        return;
+      }
+      payload = {
+        grade_level: Number(sectionForm.grade_level),
+        name: cleanName,
+        room_name: cleanText(sectionForm.room_name, 80),
+        capacity: Math.max(5, Math.min(120, Number(sectionForm.capacity) || 45)),
+        track_strand: cleanText(sectionForm.track_strand, 80),
+        adviser: sectionForm.adviser ? Number(sectionForm.adviser) : null,
+        allow_multiple_advisories: sectionForm.allow_multiple_advisories,
+      };
+    } else if (subTab === 'SUBJECTS') {
+      const cleanCode = cleanText(subjectForm.code, 30).toUpperCase();
+      const cleanTitle = cleanText(subjectForm.title, 150);
+      if (!cleanCode || !cleanTitle) {
+        showNotice('Required Fields', 'Subject code and title are required.');
+        return;
+      }
+      payload = {
+        code: cleanCode,
+        title: cleanTitle,
+        grade_level: subjectForm.grade_level ? Number(subjectForm.grade_level) : null,
+        subject_category: subjectForm.subject_category,
+        units: Math.max(1, Math.min(20, Math.round(Number(subjectForm.units) || 1))),
+      };
+    } else if (subTab === 'ROOMS') {
+      const cleanRoomName = cleanText(roomForm.name, 100);
+      if (!cleanRoomName) {
+        showNotice('Room Name Required', 'Please enter a classroom or room name.');
+        return;
+      }
+      payload = {
+        name: cleanRoomName,
+        building: cleanText(roomForm.building, 100),
+        capacity: Math.max(1, Math.min(1000, Number(roomForm.capacity) || 45)),
+        room_type: roomForm.room_type,
+        is_active: roomForm.is_active,
+      };
+    } else if (subTab === 'GRADES') {
+      const levelNum = Number(gradeForm.level_number);
+      const cleanGradeName = cleanText(gradeForm.name, 80);
+      if (!Number.isInteger(levelNum) || levelNum < 1 || levelNum > 12) {
+        showNotice('Invalid Grade Level', 'Grade level number must be between 1 and 12.');
+        return;
+      }
+      if (!cleanGradeName) {
+        showNotice('Grade Name Required', 'Please enter a grade level name.');
+        return;
+      }
+      payload = {
+        level_number: levelNum,
+        code: cleanText(gradeForm.code, 20) || `G${levelNum}`,
+        name: cleanGradeName,
+        stage: gradeForm.stage,
+      };
+    } else if (subTab === 'YEARS') {
+      const cleanYearName = cleanText(yearForm.name, 20);
+      const startDate = yearForm.start_date.trim();
+      const endDate = yearForm.end_date.trim();
+      if (!cleanYearName || !startDate || !endDate) {
+        showNotice('Required Fields', 'School year name, start date, and end date are required.');
+        return;
+      }
+      if (endDate <= startDate) {
+        showNotice('Invalid Dates', 'End date must be after start date.');
+        return;
+      }
+      payload = {
+        name: cleanYearName,
+        start_date: startDate,
+        end_date: endDate,
+        is_active: yearForm.is_active,
+      };
+    } else if (subTab === 'DEPARTMENTS') {
+      const cleanDeptName = cleanText(deptForm.name, 100);
+      if (!cleanDeptName) {
+        showNotice('Department Name Required', 'Please enter a department name.');
+        return;
+      }
+      payload = {
+        code: cleanText(deptForm.code, 20).toUpperCase(),
+        name: cleanDeptName,
+      };
+    } else {
+      const cleanHolidayDate = holidayForm.date.trim();
+      const cleanHolidayTitle = cleanText(holidayForm.title, 150);
+      if (!cleanHolidayDate || !cleanHolidayTitle) {
+        showNotice('Required Fields', 'Holiday date and title are required.');
+        return;
+      }
+      payload = {
+        date: cleanHolidayDate,
+        type: holidayForm.type,
+        title: cleanHolidayTitle,
+      };
+    }
+
     setSaving(true);
     try {
-      const endpoint = getEndpointForTab(subTab);
-      let payload: Record<string, unknown> = {};
-
-      if (subTab === 'PERIODS') {
-        payload = {
-          section: Number(periodForm.section),
-          subject: Number(periodForm.subject),
-          teacher: Number(periodForm.teacher),
-          day_of_week: periodForm.day_of_week,
-          start_time: toTimeInputValue(periodForm.start_time, periodForm.start_time),
-          end_time: toTimeInputValue(periodForm.end_time, periodForm.end_time),
-        };
-      } else if (subTab === 'SECTIONS') {
-        payload = {
-          grade_level: Number(sectionForm.grade_level),
-          name: cleanText(sectionForm.name, 80),
-          room_name: cleanText(sectionForm.room_name, 80),
-          capacity: Math.max(5, Math.min(120, Number(sectionForm.capacity) || 45)),
-          track_strand: cleanText(sectionForm.track_strand, 80),
-          adviser: sectionForm.adviser ? Number(sectionForm.adviser) : null,
-          allow_multiple_advisories: sectionForm.allow_multiple_advisories,
-        };
-      } else if (subTab === 'SUBJECTS') {
-        payload = {
-          code: cleanText(subjectForm.code, 30).toUpperCase(),
-          title: cleanText(subjectForm.title, 150),
-          grade_level: subjectForm.grade_level ? Number(subjectForm.grade_level) : null,
-          subject_category: subjectForm.subject_category,
-          units: Number(subjectForm.units) || 1.0,
-        };
-      } else if (subTab === 'ROOMS') {
-        payload = {
-          name: cleanText(roomForm.name, 100),
-          building: cleanText(roomForm.building, 100),
-          capacity: Math.max(5, Math.min(300, Number(roomForm.capacity) || 45)),
-          room_type: roomForm.room_type,
-          is_active: roomForm.is_active,
-        };
-      } else if (subTab === 'GRADES') {
-        payload = {
-          level_number: Number(gradeForm.level_number) || 7,
-          code: cleanText(gradeForm.code, 20),
-          name: cleanText(gradeForm.name, 80),
-          stage: gradeForm.stage,
-        };
-      } else if (subTab === 'YEARS') {
-        payload = {
-          name: cleanText(yearForm.name, 20),
-          start_date: yearForm.start_date.trim() || undefined,
-          end_date: yearForm.end_date.trim() || undefined,
-          is_active: yearForm.is_active,
-        };
-      } else if (subTab === 'DEPARTMENTS') {
-        payload = {
-          code: cleanText(deptForm.code, 20).toUpperCase(),
-          name: cleanText(deptForm.name, 100),
-        };
-      } else {
-        payload = {
-          date: holidayForm.date.trim(),
-          type: holidayForm.type,
-          title: cleanText(holidayForm.title, 150),
-        };
-      }
-
       if (editingItem) {
         await apiClient.patch(`${endpoint}${editingItem.id}/`, payload);
       } else {

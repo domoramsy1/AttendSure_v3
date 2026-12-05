@@ -11,11 +11,17 @@ from apps.accounts.selectors import resolve_teacher_for_user
 from apps.school.models import Section
 from apps.school.selectors import get_sections_for_user
 from common.audit import AuditedModelViewSet, record_audit_log
+from common.cache_utils import bump_cache_version
 from common.permissions import IsAdminOrPrincipal, IsTeacherOrLeader, is_admin_or_principal
 from .models import ACTIVE_ENROLLMENT_STATUSES, Enrollment
 from .selectors import get_enrollments_for_user, get_signed_qr_cards, get_students_for_user
 from .serializers import EnrollmentSerializer, StudentSerializer
 from .services import bulk_import_students_csv
+
+
+def _parse_optional_int(raw) -> int | None:
+    text = str(raw or "").strip()
+    return int(text) if (text and text.isascii() and text.isdigit()) else None
 
 
 def _get_advised_section_ids(user) -> set[int]:
@@ -44,8 +50,8 @@ class StudentViewSet(AuditedModelViewSet):
                 request,
                 message="Only System Administrators, School Principals, or the section's Homeroom Adviser can modify learner records.",
             )
-        raw_sec = request.data.get("section_id")
-        req_sec_id = int(raw_sec) if (raw_sec and str(raw_sec).isdigit()) else None
+        raw_sec = request.data.get("section_id") if "section_id" in request.data else request.data.get("section")
+        req_sec_id = _parse_optional_int(raw_sec)
 
         if instance is None:
             if not req_sec_id or req_sec_id not in advised_ids:
@@ -89,15 +95,23 @@ class StudentViewSet(AuditedModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
     def get_queryset(self):
-        sec_id = self.request.query_params.get("section_id") or self.request.query_params.get("section")
-        gl_id = self.request.query_params.get("grade_level_id") or self.request.query_params.get("grade_level")
-        sy_id = self.request.query_params.get("school_year_id") or self.request.query_params.get("school_year")
+        sec_id = _parse_optional_int(
+            self.request.query_params.get("section_id") or self.request.query_params.get("section")
+        )
+        gl_id = _parse_optional_int(
+            self.request.query_params.get("grade_level_id") or self.request.query_params.get("grade_level")
+        )
+        sy_id = _parse_optional_int(
+            self.request.query_params.get("school_year_id") or self.request.query_params.get("school_year")
+        )
+        include_advised_inactive = self.action in ("retrieve", "update", "partial_update", "destroy")
         return get_students_for_user(
             user=self.request.user,
             search=self.request.query_params.get("search", "").strip(),
-            section_id=int(sec_id) if (sec_id and str(sec_id).isdigit()) else None,
-            grade_level_id=int(gl_id) if (gl_id and str(gl_id).isdigit()) else None,
-            school_year_id=int(sy_id) if (sy_id and str(sy_id).isdigit()) else None,
+            section_id=sec_id,
+            grade_level_id=gl_id,
+            school_year_id=sy_id,
+            include_advised_all_statuses=include_advised_inactive,
         )
 
     @action(detail=False, methods=["get"], url_path="metrics")
@@ -164,10 +178,10 @@ class StudentViewSet(AuditedModelViewSet):
 
     @action(detail=False, methods=["get"], url_path="qr-cards")
     def qr_cards(self, request):
-        sec_id = request.query_params.get("section_id")
+        sec_id = _parse_optional_int(request.query_params.get("section_id"))
         cards = get_signed_qr_cards(
             user=request.user,
-            section_id=int(sec_id) if (sec_id and str(sec_id).isdigit()) else None,
+            section_id=sec_id,
             request=request,
         )
         return Response({"cards": cards, "total": len(cards)})
@@ -181,8 +195,7 @@ class StudentViewSet(AuditedModelViewSet):
     )
     def bulk_import(self, request):
         uploaded_file = request.FILES.get("file") or request.FILES.get("csv_file")
-        raw_section_id = request.data.get("section_id")
-        default_sec_id = int(raw_section_id) if (raw_section_id and str(raw_section_id).isdigit()) else None
+        default_sec_id = _parse_optional_int(request.data.get("section_id"))
         auto_create = str(request.data.get("auto_create_sections", "true")).strip().lower() in (
             "1",
             "true",
@@ -195,6 +208,7 @@ class StudentViewSet(AuditedModelViewSet):
             auto_create_sections=auto_create,
             actor=request.user,
         )
+        bump_cache_version("school", "attendance", "campus", "dtr")
         record_audit_log(
             request=request,
             table_name="students",
@@ -223,7 +237,7 @@ class EnrollmentViewSet(AuditedModelViewSet):
             )
         advised_ids = _get_advised_section_ids(request.user)
         raw_sec = request.data.get("section")
-        target_sec = int(raw_sec) if (raw_sec and str(raw_sec).isdigit()) else (instance.section_id if instance else None)
+        target_sec = _parse_optional_int(raw_sec) or (instance.section_id if instance else None)
         if not advised_ids or not target_sec or target_sec not in advised_ids:
             self.permission_denied(
                 request,
@@ -247,8 +261,10 @@ class EnrollmentViewSet(AuditedModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
     def get_queryset(self):
-        sec_id = self.request.query_params.get("section_id") or self.request.query_params.get("section")
+        sec_id = _parse_optional_int(
+            self.request.query_params.get("section_id") or self.request.query_params.get("section")
+        )
         return get_enrollments_for_user(
             user=self.request.user,
-            section_id=int(sec_id) if (sec_id and str(sec_id).isdigit()) else None,
+            section_id=sec_id,
         )

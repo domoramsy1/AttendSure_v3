@@ -183,6 +183,9 @@ export const StudentsScreen: React.FC = () => {
         if (trimmedSearch) {
           studentParams.search = trimmedSearch;
         }
+        if (selectedSectionFilter !== 'ALL') {
+          studentParams.section_id = selectedSectionFilter;
+        }
 
         const [stuRes, secRes, base] = await Promise.allSettled([
           apiClient.get(ENDPOINTS.STUDENTS, { params: studentParams, signal: controller.signal }),
@@ -220,7 +223,7 @@ export const StudentsScreen: React.FC = () => {
         }
       }
     },
-    [debouncedSearch]
+    [debouncedSearch, selectedSectionFilter]
   );
 
   useEffect(() => {
@@ -357,6 +360,7 @@ export const StudentsScreen: React.FC = () => {
   };
 
   const handleSave = async () => {
+    if (saving) return;
     setFormError(null);
     setBirthDateError(null);
 
@@ -434,7 +438,9 @@ export const StudentsScreen: React.FC = () => {
       setModalOpen(false);
       await loadData(true);
     } catch (err: unknown) {
-      showNotice('Save Failed', getFriendlyErrorMessage(err, 'Could not save student record.'));
+      const msg = getFriendlyErrorMessage(err, 'Could not save student record.');
+      if (isMounted.current) setFormError(msg);
+      showNotice('Save Failed', msg);
     } finally {
       if (isMounted.current) setSaving(false);
     }

@@ -109,7 +109,7 @@ def generate_sf4_report(
         sy_clean = str(school_year).strip()
         target_sy = (
             SchoolYear.objects.filter(id=int(sy_clean)).first()
-            if sy_clean.isdigit()
+            if (sy_clean.isascii() and sy_clean.isdigit())
             else SchoolYear.objects.filter(name__iexact=sy_clean).first()
         )
     if target_sy is None:

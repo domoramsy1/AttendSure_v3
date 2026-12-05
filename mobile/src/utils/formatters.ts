@@ -1,4 +1,4 @@
-// AttendSure Mobile - Shared 12-Hour Time, DateTime & Distance Formatters
+// AttendSure Mobile - Shared Asia/Manila 12-Hour Time, Server Clock Sync & Distance Formatters
 // File: D:\AttendSure_V3\mobile\src\utils\formatters.ts
 
 export interface FormatTimeOptions {
@@ -14,13 +14,135 @@ export interface FormatTimeRangeOptions extends FormatTimeOptions {
   separator?: string;
 }
 
+export interface ManilaDateParts {
+  year: number;
+  month: number; // 1-12
+  day: number; // 1-31
+  dayOfWeek: number; // 0 (Sun) - 6 (Sat)
+  hour: number; // 0-23
+  minute: number; // 0-59
+  second: number; // 0-59
+}
+
+export const MANILA_UTC_OFFSET_MS = 8 * 60 * 60 * 1000;
+
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const PURE_TIME_24H_RE = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
 const PURE_TIME_12H_RE = /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$/i;
 const SPACE_DATETIME_12H_RE =
   /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$/i;
+const NAIVE_ISO_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/;
+const HAS_TZ_SUFFIX_RE = /(Z|[+-]\d{2}:?\d{2})$/i;
 
 const pad2 = (n: number): string => String(n).padStart(2, '0');
+
+let serverClockOffsetMs = 0;
+let hasServerClockSync = false;
+
+/**
+ * Syncs the app's reference clock offset to the school server so displayed times,
+ * dates, GPS timestamps, and Time In signatures stay accurate even if the phone clock drifts.
+ */
+export function syncServerClockFromMs(serverTimeMs: unknown): void {
+  const parsed = Number(serverTimeMs);
+  if (!Number.isFinite(parsed) || parsed < 1_577_836_800_000) return;
+  const nextOffset = parsed - Date.now();
+  if (!hasServerClockSync || Math.abs(nextOffset - serverClockOffsetMs) >= 2000) {
+    serverClockOffsetMs = nextOffset;
+  } else {
+    serverClockOffsetMs = Math.round(serverClockOffsetMs * 0.7 + nextOffset * 0.3);
+  }
+  hasServerClockSync = true;
+}
+
+export function syncServerClockFromHeaders(
+  headers?: Record<string, unknown> | { get?: (name: string) => string | null } | null
+): void {
+  if (!headers) return;
+  let rawMs: unknown;
+  let rawDate: unknown;
+
+  if (typeof (headers as { get?: unknown }).get === 'function') {
+    const getter = (headers as { get: (name: string) => string | null }).get.bind(headers);
+    rawMs = getter('x-server-time-ms') ?? getter('X-Server-Time-Ms');
+    rawDate = getter('date') ?? getter('Date');
+  } else {
+    const rec = headers as Record<string, unknown>;
+    rawMs = rec['x-server-time-ms'] ?? rec['X-Server-Time-Ms'];
+    rawDate = rec['date'] ?? rec['Date'];
+  }
+
+  if (rawMs !== undefined && rawMs !== null && String(rawMs).trim() !== '') {
+    syncServerClockFromMs(rawMs);
+    return;
+  }
+  if (typeof rawDate === 'string' && rawDate.trim()) {
+    const parsedMs = Date.parse(rawDate);
+    if (Number.isFinite(parsedMs)) {
+      syncServerClockFromMs(parsedMs);
+    }
+  }
+}
+
+export function getServerClockOffsetMs(): number {
+  return serverClockOffsetMs;
+}
+
+export function getServerNowMs(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
+export function getServerNow(): Date {
+  return new Date(getServerNowMs());
+}
+
+/**
+ * Adjusts a device-local epoch timestamp (such as a GPS reading timestamp) into school server time
+ * while preserving the exact measured age of the reading.
+ */
+export function toServerSyncedTimestampMs(deviceTimestampMs?: number | null): number {
+  const localNow = Date.now();
+  const serverNow = localNow + serverClockOffsetMs;
+  if (
+    typeof deviceTimestampMs !== 'number' ||
+    !Number.isFinite(deviceTimestampMs) ||
+    deviceTimestampMs <= 0
+  ) {
+    return Math.round(serverNow);
+  }
+  const ageMs = localNow - deviceTimestampMs;
+  // Preserve realistic reading age (up to 24h for offline queued fixes), clamp tiny future jitter
+  if (ageMs >= -5000 && ageMs <= 86_400_000) {
+    return Math.round(serverNow - Math.max(0, ageMs));
+  }
+  return Math.round(deviceTimestampMs + serverClockOffsetMs);
+}
+
+/**
+ * Extracts year, month, day, weekday, and 24-hour clock components in fixed Asia/Manila (UTC+8).
+ * Pure UTC+8 arithmetic works identically across Hermes, Android, iOS, and Web regardless of phone timezone.
+ */
+export function getManilaParts(date: Date = getServerNow()): ManilaDateParts {
+  const shifted = new Date(date.getTime() + MANILA_UTC_OFFSET_MS);
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+    dayOfWeek: shifted.getUTCDay(),
+    hour: shifted.getUTCHours(),
+    minute: shifted.getUTCMinutes(),
+    second: shifted.getUTCSeconds(),
+  };
+}
+
+/**
+ * Returns the YYYY-MM-DD calendar date in Asia/Manila (never UTC toISOString()).
+ */
+export function getManilaDateString(date: Date = getServerNow()): string {
+  const p = getManilaParts(date);
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}`;
+}
 
 /**
  * Pure-math 12-hour formatter that never relies on Android/iOS device 24-hour locale settings.
@@ -65,7 +187,24 @@ const parseMobileDate = (value: Date | string | number): Date | null => {
     const mer = space12[7].toUpperCase();
     if (h12 >= 1 && h12 <= 12 && minute <= 59 && second <= 59) {
       const h24 = mer === 'AM' ? (h12 === 12 ? 0 : h12) : h12 === 12 ? 12 : h12 + 12;
-      const dt = new Date(year, month - 1, day, h24, minute, second);
+      const utcMs = Date.UTC(year, month - 1, day, h24, minute, second) - MANILA_UTC_OFFSET_MS;
+      const dt = new Date(utcMs);
+      return Number.isNaN(dt.getTime()) ? null : dt;
+    }
+  }
+
+  // Interpret naive ISO strings without timezone suffix as Asia/Manila (+08:00)
+  if (!HAS_TZ_SUFFIX_RE.test(raw)) {
+    const naiveMatch = NAIVE_ISO_DATETIME_RE.exec(raw);
+    if (naiveMatch) {
+      const year = Number(naiveMatch[1]);
+      const month = Number(naiveMatch[2]);
+      const day = Number(naiveMatch[3]);
+      const hour = Number(naiveMatch[4]);
+      const minute = Number(naiveMatch[5]);
+      const second = Number(naiveMatch[6] || 0);
+      const utcMs = Date.UTC(year, month - 1, day, hour, minute, second) - MANILA_UTC_OFFSET_MS;
+      const dt = new Date(utcMs);
       return Number.isNaN(dt.getTime()) ? null : dt;
     }
   }
@@ -79,8 +218,8 @@ const parseMobileDate = (value: Date | string | number): Date | null => {
 };
 
 /**
- * Formats a Date, ISO string, or "HH:MM" / "HH:MM:SS" time string into explicit 12-hour AM/PM format
- * (e.g. "7:30 AM", "4:45:12 PM") independent of device clock settings.
+ * Formats a Date, ISO string, or "HH:MM" / "HH:MM:SS" time string into explicit Asia/Manila
+ * 12-hour AM/PM format (e.g. "7:30 AM", "4:45:12 PM") independent of phone timezone/clock settings.
  */
 export function formatTime12h(
   value: Date | string | number | null | undefined,
@@ -120,18 +259,24 @@ export function formatTime12h(
 
   const parsed = parseMobileDate(value);
   if (parsed) {
-    return formatParts12h(parsed.getHours(), parsed.getMinutes(), parsed.getSeconds(), includeSeconds);
+    const p = getManilaParts(parsed);
+    return formatParts12h(p.hour, p.minute, p.second, includeSeconds);
   }
 
-  // Fallback regex for unusual runtime timestamp strings
+  // Fallback regex for unusual runtime timestamp strings — always preserves AM/PM if present
   if (typeof value === 'string') {
-    const fallbackMatch = value.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    const fallbackMatch = value.match(/(?:^|[^\d])(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?/i);
     if (fallbackMatch) {
-      const h = Number(fallbackMatch[1]);
+      const rawH = Number(fallbackMatch[1]);
       const m = Number(fallbackMatch[2]);
       const s = Number(fallbackMatch[3] || 0);
-      if (h >= 0 && h <= 23 && m <= 59 && s <= 59) {
-        return formatParts12h(h, m, s, includeSeconds);
+      const mer = fallbackMatch[4] ? fallbackMatch[4].toUpperCase() : null;
+      if (mer && rawH >= 1 && rawH <= 12 && m <= 59 && s <= 59) {
+        const h24 = mer === 'AM' ? (rawH === 12 ? 0 : rawH) : rawH === 12 ? 12 : rawH + 12;
+        return formatParts12h(h24, m, s, includeSeconds);
+      }
+      if (!mer && rawH >= 0 && rawH <= 23 && m <= 59 && s <= 59) {
+        return formatParts12h(rawH, m, s, includeSeconds);
       }
     }
   }
@@ -140,7 +285,7 @@ export function formatTime12h(
 }
 
 /**
- * Formats a Date or datetime string into explicit local date + 12-hour AM/PM time
+ * Formats a Date or datetime string into explicit Asia/Manila date + 12-hour AM/PM time
  * (e.g. "Nov 25, 2026, 7:30 AM").
  */
 export function formatDateTime12h(
@@ -159,16 +304,10 @@ export function formatDateTime12h(
     return fallback;
   }
 
-  const monthName = MONTHS_SHORT[parsed.getMonth()] || 'Jan';
-  const day = parsed.getDate();
-  const year = parsed.getFullYear();
-  const datePart = includeYear ? `${monthName} ${day}, ${year}` : `${monthName} ${day}`;
-  const timePart = formatParts12h(
-    parsed.getHours(),
-    parsed.getMinutes(),
-    parsed.getSeconds(),
-    includeSeconds
-  );
+  const p = getManilaParts(parsed);
+  const monthName = MONTHS_SHORT[p.month - 1] || 'Jan';
+  const datePart = includeYear ? `${monthName} ${p.day}, ${p.year}` : `${monthName} ${p.day}`;
+  const timePart = formatParts12h(p.hour, p.minute, p.second, includeSeconds);
   return `${datePart}, ${timePart}`;
 }
 
@@ -215,7 +354,7 @@ export function toTimeInputValue(value: string | null | undefined, fallback = ''
 }
 
 /**
- * Safely parses Django ISO, UTC, or SQLite date strings into human-readable 12-hour time.
+ * Safely parses Django ISO, UTC, or SQLite date strings into human-readable 12-hour Manila time.
  */
 export function formatScanTime(rawDate?: string | null): string {
   return formatTime12h(rawDate, { fallback: '--:--' });

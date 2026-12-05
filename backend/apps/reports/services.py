@@ -32,12 +32,12 @@ def process_monthly_dtr_action(
     leader = is_school_leader(user)
     own_teacher = resolve_teacher_for_user(user)
 
-    target_id = teacher_id or payload.get("teacher_id")
+    target_id = str(teacher_id or payload.get("teacher_id") or "").strip()
     teacher = (
         TeacherProfile.objects.select_related("user")
         .filter(id=int(target_id))
         .first()
-        if (target_id and str(target_id).isdigit())
+        if (target_id and target_id.isascii() and target_id.isdigit())
         else own_teacher
     )
     if not teacher:

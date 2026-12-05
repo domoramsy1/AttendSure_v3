@@ -109,18 +109,45 @@ export const AcademicSetupModal: React.FC<AcademicSetupModalProps> = ({
     setError(null);
     try {
       const results = await Promise.allSettled([
-        apiClient.get(API_ROUTES.school.schoolYears, { signal: controller.signal }),
-        apiClient.get(API_ROUTES.school.gradeLevels, { signal: controller.signal }),
-        apiClient.get(API_ROUTES.school.rooms, { signal: controller.signal }),
-        apiClient.get(API_ROUTES.school.subjects, { signal: controller.signal }),
-        apiClient.get(API_ROUTES.school.sections, { params: { page_size: 300 }, signal: controller.signal }),
+        apiClient.get(API_ROUTES.school.schoolYears, {
+          params: { page_size: 300, nocache: 1 },
+          signal: controller.signal,
+        }),
+        apiClient.get(API_ROUTES.school.gradeLevels, {
+          params: { page_size: 300, nocache: 1 },
+          signal: controller.signal,
+        }),
+        apiClient.get(API_ROUTES.school.rooms, {
+          params: { page_size: 300, nocache: 1 },
+          signal: controller.signal,
+        }),
+        apiClient.get(API_ROUTES.school.subjects, {
+          params: { page_size: 300, nocache: 1 },
+          signal: controller.signal,
+        }),
+        apiClient.get(API_ROUTES.school.sections, {
+          params: { page_size: 300, nocache: 1 },
+          signal: controller.signal,
+        }),
         apiClient
-          .get(API_ROUTES.accounts.teachersDropdown, { signal: controller.signal })
+          .get(API_ROUTES.accounts.teachersDropdown, {
+            params: { nocache: 1 },
+            signal: controller.signal,
+          })
           .catch(() =>
-            apiClient.get(API_ROUTES.accounts.teachers, { params: { page_size: 300 }, signal: controller.signal })
+            apiClient.get(API_ROUTES.accounts.teachers, {
+              params: { page_size: 300, nocache: 1 },
+              signal: controller.signal,
+            })
           ),
-        apiClient.get(API_ROUTES.school.periods, { params: { page_size: 300 }, signal: controller.signal }),
-        apiClient.get(API_ROUTES.school.holidays, { params: { page_size: 200 }, signal: controller.signal }),
+        apiClient.get(API_ROUTES.school.periods, {
+          params: { page_size: 300, nocache: 1 },
+          signal: controller.signal,
+        }),
+        apiClient.get(API_ROUTES.school.holidays, {
+          params: { page_size: 200, nocache: 1 },
+          signal: controller.signal,
+        }),
       ]);
 
       if (controller.signal.aborted) return;

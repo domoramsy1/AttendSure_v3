@@ -83,6 +83,23 @@ export const SimpleLookupCrudForm: React.FC<SimpleLookupCrudFormProps> = ({
     onStatusRef.current(null, null);
   }, [activeSubTab]);
 
+  useEffect(() => {
+    if (!simpleForm.id) return;
+    const activeItems =
+      activeSubTab === 'ROOMS'
+        ? rooms
+        : activeSubTab === 'SUBJECTS'
+          ? subjects
+          : activeSubTab === 'GRADES'
+            ? grades
+            : activeSubTab === 'YEARS'
+              ? years
+              : holidays;
+    if (!activeItems.some((item) => item.id === simpleForm.id)) {
+      setSimpleForm(EMPTY_SIMPLE_FORM);
+    }
+  }, [activeSubTab, rooms, subjects, grades, years, holidays, simpleForm.id]);
+
   const checkFieldType = activeSubTab === 'SUBJECTS' ? 'subject_code' : 'room_name';
   const checkValue =
     activeSubTab === 'SUBJECTS'
@@ -106,6 +123,7 @@ export const SimpleLookupCrudForm: React.FC<SimpleLookupCrudFormProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || simpleBlocked) return;
     setSubmitting(true);
     onStatus(null, null);
 
@@ -161,6 +179,11 @@ export const SimpleLookupCrudForm: React.FC<SimpleLookupCrudFormProps> = ({
         const cleanCode = sanitizeAcademicField(simpleForm.code, 20).trim();
         if (!cleanCode || !simpleForm.start_date || !simpleForm.end_date) {
           onStatus('School year code, start date, and end date are required.', null);
+          setSubmitting(false);
+          return;
+        }
+        if (simpleForm.end_date <= simpleForm.start_date) {
+          onStatus('End date must be after start date.', null);
           setSubmitting(false);
           return;
         }
@@ -331,7 +354,7 @@ export const SimpleLookupCrudForm: React.FC<SimpleLookupCrudFormProps> = ({
                 <input
                   type="number"
                   min={1}
-                  max={20}
+                  max={12}
                   value={simpleForm.level_order}
                   onChange={(e) => setSimpleForm({ ...simpleForm, level_order: Number(e.target.value) || 1 })}
                   style={inputStyle(tokens)}

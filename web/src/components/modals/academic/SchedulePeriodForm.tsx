@@ -222,8 +222,15 @@ export const SchedulePeriodForm: React.FC<SchedulePeriodFormProps> = ({
 
   const scheduleBlocked = periodConflict.checking || periodConflict.has_conflict;
 
+  useEffect(() => {
+    if (scheduleForm.id && !schedules.some((item) => item.id === scheduleForm.id)) {
+      setScheduleForm(EMPTY_SCHEDULE_FORM);
+    }
+  }, [schedules, scheduleForm.id]);
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || scheduleBlocked) return;
     if (!scheduleForm.section_id) {
       onStatus('Please select a class section.', null);
       return;

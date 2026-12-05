@@ -35,11 +35,9 @@ def generate_sf1_report(
 
     sy = section.school_year
     sy_name = str(school_year or (sy.name if sy else "2026-2027"))
-    base_yr = (
-        int(sy_name.split("-")[0])
-        if "-" in sy_name and sy_name.split("-")[0].isdigit()
-        else 2026
-    )
+    sy_prefix = sy_name.split("-")[0].strip() if "-" in sy_name else ""
+    parsed_yr = int(sy_prefix) if (sy_prefix.isascii() and sy_prefix.isdigit()) else 2026
+    base_yr = parsed_yr if 1900 <= parsed_yr <= 2100 else 2026
     june_1 = date(base_yr, 6, 1)
     cutoff = (sy.baseline_cutoff_date if sy else None) or (
         june_1 + timedelta(days=(4 - june_1.weekday()) % 7)

@@ -7,6 +7,7 @@ import time
 from django.core.cache import cache
 from django.db import connection
 from django.http import JsonResponse
+from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
@@ -46,6 +47,8 @@ class ApiSecurityMiddleware:
         response["X-Frame-Options"] = "DENY"
         response["Referrer-Policy"] = "same-origin"
         response["Permissions-Policy"] = "camera=(self), geolocation=(self), microphone=()"
+        if request.path.startswith("/api/"):
+            response["X-Server-Time-Ms"] = str(int(time.time() * 1000))
 
         if request.path.startswith(("/api/auth/", "/api/v1/accounts/login", "/api/me", "/api/v1/accounts/me")):
             response["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
@@ -62,12 +65,16 @@ def database_health_view(request):
         cursor.execute("SELECT 1;")
         cursor.fetchone()
     latency_ms = max(1, round((time.perf_counter() - started) * 1000))
+    now_local = timezone.localtime()
     return Response(
         {
             "ok": True,
             "status": "CONNECTED",
             "database": "CONNECTED",
             "latency_ms": latency_ms,
+            "server_time_ms": int(time.time() * 1000),
+            "server_time_iso": now_local.isoformat(),
+            "timezone": "Asia/Manila",
         },
         status=status.HTTP_200_OK,
     )

@@ -407,6 +407,7 @@ export const StudentsTab: React.FC = () => {
 
   const handleRunCsvImport = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (importingCsv) return;
     setImportError(null);
     setImportSummary(null);
 
@@ -558,6 +559,7 @@ export const StudentsTab: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setFormError(null);
 
     if (formData.lrn.trim().length !== 12) {
@@ -684,9 +686,13 @@ export const StudentsTab: React.FC = () => {
       onConfirm: async () => {
         try {
           await apiClient.delete(`${API_ROUTES.students.list}${st.id}/`);
+          const nextPage = students.length <= 1 && currentPage > 1 ? currentPage - 1 : currentPage;
+          setSelectedStudentIds((prev) => prev.filter((id) => id !== st.id));
+          if (badgeStudent?.id === st.id) setBadgeStudent(null);
+          if (nextPage !== currentPage) setCurrentPage(nextPage);
           showAlert({ title: 'Student Removed', message: `${st.full_name} was removed from the class list.`, type: 'info' });
           await loadMetrics(true);
-          await loadStudents(currentPage, pageSize, true, true);
+          await loadStudents(nextPage, pageSize, true, true);
         } catch (err) {
           showAlert({ title: 'Delete Failed', message: extractApiError(err, 'Could not delete student record.'), type: 'error' });
         }
